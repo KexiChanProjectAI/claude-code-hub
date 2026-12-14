@@ -180,7 +180,11 @@ export class ReplayDurableConflictError extends Error {
   }
 }
 
-export const REPLAY_CLEANUP_BATCH_SIZE = 100;
+/**
+ * Rows deleted per cleanup statement. Rows average about 54 KB on disk (mostly TOAST), so a
+ * full batch is about 50 MB of deletes, well inside DB_STATEMENT_TIMEOUT_MS.
+ */
+export const REPLAY_CLEANUP_BATCH_SIZE = 1000;
 
 function hasMatchingHeaders(
   expected: Record<string, string>,
@@ -633,6 +637,25 @@ export class ReplayStore {
     `);
 
     return Array.isArray(deleted) ? deleted.length : 0;
+  }
+
+  /**
+   * Seconds between the database clock and the oldest row that expired before `cutoff`;
+   * null when no such row is left. Served by idx_replay_payloads_expires_at.
+   */
+  async getOldestExpiredLagSeconds(cutoff = new Date()): Promise<number | null> {
+    const rows = await db.execute(sql`
+      SELECT EXTRACT(EPOCH FROM (now() - min(expires_at)))::float8 AS lag_seconds
+      FROM replay_payloads
+      WHERE expires_at < ${sql.param(cutoff, replayPayloads.expiresAt)}
+    `);
+
+    const value = Array.isArray(rows)
+      ? (rows[0] as { lag_seconds?: unknown } | undefined)?.lag_seconds
+      : undefined;
+    if (value === null || value === undefined) return null;
+    const lagSeconds = Number(value);
+    return Number.isFinite(lagSeconds) ? lagSeconds : null;
   }
 
   async findCompleted(replayId: string): Promise<typeof replayPayloads.$inferSelect | null> {

@@ -3,6 +3,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getReplayStore,
+  REPLAY_CLEANUP_BATCH_SIZE,
   type ReplayMeta,
   type ReplayPersistedRow,
   ReplayStore,
@@ -766,7 +767,7 @@ describe("ReplayStore：PG 完成持久层", () => {
     await expect(store.persistCompleted(makePersistedRow())).rejects.toThrow("pg down");
   });
 
-  it("cleanupExpired 单批锁定并删除最多 100 条过期行", async () => {
+  it("cleanupExpired 单批锁定并删除最多 REPLAY_CLEANUP_BATCH_SIZE 条过期行", async () => {
     dbState.executeRows = [{ deleted: 1 }, { deleted: 1 }];
     const store = new ReplayStore();
     const cutoff = new Date("2026-08-02T12:00:00.000Z");
@@ -785,6 +786,44 @@ describe("ReplayStore：PG 完成持久层", () => {
     expect(dialect.sqlToQuery(dbState.executeQueries[0] as SQL).params[0]).toBe(
       cutoff.toISOString()
     );
+  });
+
+  it("REPLAY_CLEANUP_BATCH_SIZE 足够大，单批删除 1000 行并作为 LIMIT 参数", async () => {
+    expect(REPLAY_CLEANUP_BATCH_SIZE).toBe(1000);
+    dbState.executeRows = [];
+    const store = new ReplayStore();
+
+    await expect(store.cleanupExpired(new Date())).resolves.toBe(0);
+    expect(dialect.sqlToQuery(dbState.executeQueries[0] as SQL).params[1]).toBe(1000);
+  });
+
+  it("getOldestExpiredLagSeconds 按 cutoff 查最早过期行的滞后秒数", async () => {
+    dbState.executeRows = [{ lag_seconds: "5400.25" }];
+    const store = new ReplayStore();
+    const cutoff = new Date("2026-12-14T06:00:00.000Z");
+
+    await expect(store.getOldestExpiredLagSeconds(cutoff)).resolves.toBe(5400.25);
+
+    const lagSql = toSqlText(dbState.executeQueries[0]).toLowerCase();
+    expect(lagSql).toContain("min(expires_at)");
+    expect(lagSql).toContain("now()");
+    expect(lagSql).toContain("expires_at < $1");
+    expect(dialect.sqlToQuery(dbState.executeQueries[0] as SQL).params[0]).toBe(
+      cutoff.toISOString()
+    );
+  });
+
+  it("getOldestExpiredLagSeconds 没有过期行时返回 null", async () => {
+    const store = new ReplayStore();
+
+    dbState.executeRows = [{ lag_seconds: null }];
+    await expect(store.getOldestExpiredLagSeconds()).resolves.toBeNull();
+
+    dbState.executeRows = [];
+    await expect(store.getOldestExpiredLagSeconds()).resolves.toBeNull();
+
+    dbState.executeRows = [{ lag_seconds: "not-a-number" }];
+    await expect(store.getOldestExpiredLagSeconds()).resolves.toBeNull();
   });
 
   it("findCompleted 只按 replayId + 未过期条件查询并返回首行", async () => {

@@ -23,6 +23,7 @@ const instrumentationState = globalThis as unknown as {
   __CCH_CACHE_EFFECTIVENESS_INTERVAL_ID__?: ReturnType<typeof setInterval>;
   __CCH_REPLAY_CLEANUP_STARTED__?: boolean;
   __CCH_REPLAY_CLEANUP_INTERVAL_ID__?: ReturnType<typeof setInterval>;
+  __CCH_REPLAY_CLEANUP_FOLLOWUP_ID__?: ReturnType<typeof setTimeout> | null;
   __CCH_EDGE_WATCHDOG_STARTED__?: boolean;
   __CCH_EDGE_WATCHDOG_INTERVAL_ID__?: ReturnType<typeof setInterval>;
   __CCH_API_KEY_VF_SYNC_STARTED__?: boolean;
@@ -326,7 +327,17 @@ export function describeSchedulerError(error: unknown): {
   };
 }
 
-/** Replay PG 持久层过期行清理：数据库就绪后立即执行，之后每 10 分钟执行。 */
+/** Replay cleanup runs this often while it keeps up. */
+export const REPLAY_CLEANUP_INTERVAL_MS = 60 * 1000;
+/** Delay before the next tick when the last one stopped on a full batch. */
+export const REPLAY_CLEANUP_BACKLOG_FOLLOWUP_MS = 5 * 1000;
+/** A backlog whose oldest expired row is older than this is logged at error. */
+export const REPLAY_CLEANUP_LAG_ERROR_SECONDS = 60 * 60;
+
+/**
+ * Replay PG 持久层过期行清理：数据库就绪后立即执行，之后每分钟执行；
+ * 上一轮以满批结束（仍有积压）时 5 秒后再跑一轮。
+ */
 export async function startReplayCleanupScheduler(): Promise<void> {
   if (instrumentationState.__CCH_REPLAY_CLEANUP_STARTED__) {
     return;
@@ -334,12 +345,39 @@ export async function startReplayCleanupScheduler(): Promise<void> {
 
   try {
     const { runReplayCleanupTick } = await import("@/lib/replay-cleanup");
-    const intervalMs = 10 * 60 * 1000;
+    const intervalMs = REPLAY_CLEANUP_INTERVAL_MS;
+
+    const scheduleFollowUp = () => {
+      if (instrumentationState.__CCH_REPLAY_CLEANUP_FOLLOWUP_ID__) {
+        return;
+      }
+      instrumentationState.__CCH_REPLAY_CLEANUP_FOLLOWUP_ID__ = setTimeout(() => {
+        instrumentationState.__CCH_REPLAY_CLEANUP_FOLLOWUP_ID__ = null;
+        runTick();
+      }, REPLAY_CLEANUP_BACKLOG_FOLLOWUP_MS);
+    };
 
     const runTick = () => {
       void runReplayCleanupTick()
         .then((result) => {
-          if (result.deleted > 0) {
+          if (result.status !== "completed") {
+            return;
+          }
+          if (result.backlog) {
+            const lagSeconds = result.oldestExpiredLagSeconds;
+            const details = {
+              deleted: result.deleted,
+              batches: result.batches,
+              durationMs: result.durationMs,
+              oldestExpiredLagSeconds: lagSeconds === null ? null : Math.round(lagSeconds),
+            };
+            if (lagSeconds !== null && lagSeconds > REPLAY_CLEANUP_LAG_ERROR_SECONDS) {
+              logger.error(details, "[Instrumentation] Replay cleanup is more than 1 hour behind");
+            } else {
+              logger.warn(details, "[Instrumentation] Replay cleanup tick ended with a backlog");
+            }
+            scheduleFollowUp();
+          } else if (result.deleted > 0) {
             logger.info(result, "[Instrumentation] Replay cleanup tick completed");
           }
         })
