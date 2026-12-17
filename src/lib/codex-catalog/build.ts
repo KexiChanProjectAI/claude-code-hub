@@ -41,6 +41,25 @@ function entryPriority(match: TemplateMatch, templatePriority: number): number {
 }
 
 /**
+ * Codex sends the `persistent` level upstream as `reasoning.effort: "disabled"`, which only
+ * some models accept. A borrowed template (vendor, family or fallback match) says nothing
+ * about the actual model, so the level is offered only when the model has its own template.
+ */
+const PERSISTENT_EFFORT = "persistent";
+
+function withoutPersistentEffort(model: CodexCatalogModel): CodexCatalogModel {
+  return {
+    ...model,
+    supported_reasoning_levels: model.supported_reasoning_levels.filter(
+      (level) => level.effort !== PERSISTENT_EFFORT
+    ),
+    ...(model.default_reasoning_level === PERSISTENT_EFFORT
+      ? { default_reasoning_level: null }
+      : {}),
+  };
+}
+
+/**
  * Build one catalog entry from the matching template.
  *
  * Every template field (system prompt, tool config, reasoning levels, ...) is kept so the
@@ -56,7 +75,9 @@ export function buildCodexCatalogEntry(
   if (!found) return null;
 
   const { template, match } = found;
-  const cloned = structuredClone(template) as CodexCatalogModel;
+  const ownTemplate = match === "exact" || match === "prefix";
+  const copied = structuredClone(template) as CodexCatalogModel;
+  const cloned = ownTemplate ? copied : withoutPersistentEffort(copied);
   return {
     ...cloned,
     slug: gatewayId,

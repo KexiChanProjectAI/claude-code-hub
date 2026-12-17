@@ -126,7 +126,7 @@ describe("DeepSeek models in the catalog", () => {
       loadBuiltinTemplates()
     );
     expect(models.map((m) => [m.slug, m.display_name, m.priority])).toEqual([
-      ["gpt-5.5", "GPT-5.5", 13],
+      ["gpt-5.5", "GPT-5.5", 14],
       ["deepseek/deepseek-flash", "DeepSeek-Flash", 101],
       ["deepseek-v4-pro", "DeepSeek-V4-Pro", 102],
       ["deepseek-v4-flash", "deepseek-v4-flash", 152],

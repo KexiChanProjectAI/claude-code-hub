@@ -12,7 +12,7 @@ describe("Codex catalog schema", () => {
   it("accepts the bundled Codex built-in catalog", () => {
     const parsed = CodexCatalogResponseSchema.safeParse(builtin);
     expect(parsed.success).toBe(true);
-    expect(parsed.data?.models.length).toBe(12);
+    expect(parsed.data?.models.length).toBe(15);
   });
 
   it("accepts the bundled DeepSeek catalog", () => {

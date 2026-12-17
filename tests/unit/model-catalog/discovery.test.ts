@@ -129,7 +129,7 @@ describe("toDiscoveryRow", () => {
   it("uses curated templates for capabilities and filters unknown levels", () => {
     const sol = toDiscoveryRow(model({ id: "openai/gpt-6.1-sol" }), templates, 1);
     expect(sol.metadata.display_name).toBe("GPT-6.1-Sol");
-    expect(sol.context_length).toBe(272000);
+    expect(sol.context_length).toBe(500000);
     expect(sol.input_modalities).toEqual(["text", "image"]);
     expect(sol.supported_reasoning_levels).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(sol.default_reasoning_level).toBe("low");

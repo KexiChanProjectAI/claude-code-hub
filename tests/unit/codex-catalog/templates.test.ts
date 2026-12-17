@@ -209,8 +209,8 @@ describe("parseTemplates / loadBuiltinTemplates", () => {
 
   it("loads and memoizes the bundled templates", () => {
     const first = loadBuiltinTemplates();
-    expect(first.length).toBe(14);
-    expect(pickFallbackTemplate(first)?.slug).toBe("gpt-6.1-sol");
+    expect(first.length).toBe(17);
+    expect(pickFallbackTemplate(first)?.slug).toBe("gpt-6.3-astra");
     expect(loadBuiltinTemplates()).toBe(first);
     const sol = first.find((t) => t.slug === "gpt-6.1-sol");
     expect(sol?.model_messages?.instructions_template?.length).toBeGreaterThan(10_000);
