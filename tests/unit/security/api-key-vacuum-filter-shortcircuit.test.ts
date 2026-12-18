@@ -30,12 +30,12 @@ describe("API Key Vacuum Filter：负向短路（避免打 DB）", () => {
   test("validateApiKeyAndGetUser：definitely not present 时应直接返回 null", async () => {
     const { validateApiKeyAndGetUser } = await import("@/repository/key");
     await expect(validateApiKeyAndGetUser("invalid_key")).resolves.toBeNull();
-    expect(isDefinitelyNotPresent).toHaveBeenCalledWith("invalid_key");
+    expect(isDefinitelyNotPresent).toHaveBeenCalledWith("invalid-key");
   });
 
   test("findActiveKeyByKeyString：definitely not present 时应直接返回 null", async () => {
     const { findActiveKeyByKeyString } = await import("@/repository/key");
     await expect(findActiveKeyByKeyString("invalid_key")).resolves.toBeNull();
-    expect(isDefinitelyNotPresent).toHaveBeenCalledWith("invalid_key");
+    expect(isDefinitelyNotPresent).toHaveBeenCalledWith("invalid-key");
   });
 });

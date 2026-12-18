@@ -39,3 +39,16 @@ export function extractApiCredentialFromHeaders(
 export function extractApiKeyFromHeaders(headers: ApiCredentialHeaders): string | null {
   return extractApiCredentialFromHeaders(headers).token;
 }
+
+/**
+ * Canonical form used to look up a client-supplied API key.
+ *
+ * `-` and `_` are equivalent in API keys: some clients and copy paths turn
+ * `sk-...` into `sk_...`. Every key CCH generates (`sk-<hex>`) already uses
+ * `-` only, so mapping `_` to `-` lets the lookup stay an exact, indexed match
+ * against the stored value. Keys inserted by hand must also avoid `_`, or they
+ * will no longer match.
+ */
+export function canonicalizeApiKey(key: string): string {
+  return key.replaceAll("_", "-");
+}

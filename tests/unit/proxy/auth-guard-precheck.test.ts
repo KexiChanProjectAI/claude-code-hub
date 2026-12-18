@@ -92,7 +92,7 @@ describe("ProxyAuthenticator pre-auth candidate key lockout", () => {
     resolveApiKeyAuthOutcome.mockResolvedValue({
       ok: true,
       user: { id: 1, name: "alice", isEnabled: true, expiresAt: null },
-      key: { name: "primary-key" },
+      key: { name: "primary-key", key: "sk-success" },
     });
 
     const { ProxyAuthenticator } = await import("@/app/v1/_lib/proxy/auth-guard");

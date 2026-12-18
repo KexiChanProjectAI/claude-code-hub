@@ -1,4 +1,7 @@
-import { extractApiKeyFromHeaders as sharedExtractApiKeyFromHeaders } from "@/lib/api/auth-header-extractor";
+import {
+  canonicalizeApiKey,
+  extractApiKeyFromHeaders as sharedExtractApiKeyFromHeaders,
+} from "@/lib/api/auth-header-extractor";
 import { getClientIpWithFreshSettings } from "@/lib/ip";
 import { logger } from "@/lib/logger";
 import { LoginAbusePolicy } from "@/lib/security/login-abuse-policy";
@@ -311,7 +314,9 @@ export class ProxyAuthenticator {
       keyName: outcome.key.name,
     });
 
-    return { user: outcome.user, key: outcome.key, apiKey, success: true };
+    // Record the stored key, not the client's spelling: message_request.key and
+    // usage_ledger.key are joined against keys.key for per-key statistics.
+    return { user: outcome.user, key: outcome.key, apiKey: outcome.key.key, success: true };
   }
 
   private static extractKeyFromAuthorization(authHeader?: string): string | null {
@@ -329,7 +334,8 @@ export class ProxyAuthenticator {
       return null;
     }
 
-    return match[1]?.trim() ?? null;
+    const key = match[1]?.trim();
+    return key ? canonicalizeApiKey(key) : null;
   }
 
   private static normalizeKey(value?: string): string | null {
@@ -337,8 +343,10 @@ export class ProxyAuthenticator {
       return null;
     }
 
+    // Canonical form, so `sk_x` and `sk-x` sent through two headers do not
+    // count as conflicting keys and share one brute-force bucket.
     const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    return trimmed.length > 0 ? canonicalizeApiKey(trimmed) : null;
   }
 }
 

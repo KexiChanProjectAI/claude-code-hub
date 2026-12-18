@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { db } from "@/drizzle/db";
 import { messageRequest } from "@/drizzle/schema";
+import { canonicalizeApiKey } from "@/lib/api/auth-header-extractor";
 import { logger } from "@/lib/logger";
 import { getMemoryGovernor } from "@/lib/memory/governor";
 import { validateApiKeyAndGetUser } from "@/repository/key";
@@ -93,12 +94,13 @@ export async function recordPreAuthLocalCapacityRejection(
   });
 
   try {
-    const apiKey = extractApiKeyFromHeaders({
+    const rawApiKey = extractApiKeyFromHeaders({
       authorization: c.req.header("authorization"),
       "x-api-key": c.req.header("x-api-key"),
       "x-goog-api-key": c.req.header("x-goog-api-key"),
     });
-    if (!apiKey) return false;
+    if (!rawApiKey) return false;
+    const apiKey = canonicalizeApiKey(rawApiKey);
     const now = Date.now();
     if (suppressIfThrottled(apiKey, now)) return false;
     if (!takePreAuthLookupSlot(now)) return false;

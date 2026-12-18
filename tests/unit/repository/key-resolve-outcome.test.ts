@@ -202,6 +202,25 @@ describe("repository/key resolveApiKeyAuthOutcome", () => {
     }
   });
 
+  it("treats _ as - so sk_test matches the stored sk-test", async () => {
+    whereMock.mockResolvedValueOnce([activeRow()]);
+
+    const cache = await import("@/lib/security/api-key-auth-cache");
+    const { apiKeyVacuumFilter } = await import("@/lib/security/api-key-vacuum-filter");
+    const { resolveApiKeyAuthOutcome } = await import("@/repository/key");
+    const outcome = await resolveApiKeyAuthOutcome("sk_test");
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.key.key).toBe("sk-test");
+    }
+    // Filter, Redis and the DB all see the canonical form.
+    expect(apiKeyVacuumFilter.isDefinitelyNotPresent).toHaveBeenCalledWith("sk-test");
+    expect(cache.getCachedActiveKey).toHaveBeenCalledWith("sk-test");
+    expect(JSON.stringify(whereMock.mock.calls[0])).toContain('["keys.key","sk-test"]');
+    expect(cache.cacheAuthResult).toHaveBeenCalledWith("sk-test", expect.anything());
+  });
+
   it("returns not_found when the row does not exist", async () => {
     whereMock.mockResolvedValueOnce([]);
 

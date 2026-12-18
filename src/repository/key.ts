@@ -3,6 +3,7 @@
 import { and, count, desc, eq, gt, gte, inArray, isNull, lt, or, sql, sum } from "drizzle-orm";
 import { db } from "@/drizzle/db";
 import { keys, providers, usageLedger, users } from "@/drizzle/schema";
+import { canonicalizeApiKey } from "@/lib/api/auth-header-extractor";
 import { CHANNEL_API_KEYS_UPDATED, publishCacheInvalidation } from "@/lib/redis/pubsub";
 import {
   cacheActiveKey,
@@ -480,7 +481,8 @@ export async function resetKeyCostResetAt(keyId: number, resetAt: Date | null): 
   return result.length > 0;
 }
 
-export async function findActiveKeyByKeyString(keyString: string): Promise<Key | null> {
+export async function findActiveKeyByKeyString(rawKeyString: string): Promise<Key | null> {
+  const keyString = canonicalizeApiKey(rawKeyString);
   const vfSaysMissing = apiKeyVacuumFilter.isDefinitelyNotPresent(keyString) === true;
 
   // Redis 缓存命中：避免打 DB
@@ -565,7 +567,9 @@ export type ApiKeyAuthOutcome =
  * the caller inspects `user.isEnabled` / `user.expiresAt` directly so it can
  * apply consistent semantics across the proxy and UI auth paths.
  */
-export async function resolveApiKeyAuthOutcome(keyString: string): Promise<ApiKeyAuthOutcome> {
+export async function resolveApiKeyAuthOutcome(rawKeyString: string): Promise<ApiKeyAuthOutcome> {
+  // `-` and `_` are equivalent in API keys; stored keys use `-`.
+  const keyString = canonicalizeApiKey(rawKeyString);
   const vfSaysMissing = apiKeyVacuumFilter.isDefinitelyNotPresent(keyString) === true;
 
   // 默认鉴权链路：Vacuum Filter -> Redis -> DB
