@@ -175,12 +175,17 @@ describe("clientScopeForSession preflight", () => {
     expect(scope.denied).toBeUndefined();
   });
 
-  it("uses the key group, not the user group, like the router", async () => {
+  it("intersects the user's granted groups with the key's groups, like the router", async () => {
     vi.mocked(findAllProviders).mockResolvedValueOnce([
       provider({ id: 1, groupTag: "vip" }),
       provider({ id: 2 }),
+      provider({ id: 3, groupTag: "vendor-a" }),
+      provider({ id: 4, groupTag: "vendor-b" }),
     ]);
-    await clientScopeForSession(subject(), { user: {}, key: { providerGroup: "vip" } });
+    await clientScopeForSession(subject(), {
+      user: { providerGroup: "vip,vendor-a" },
+      key: { providerGroup: "vip,vendor-b" },
+    });
     expect(vi.mocked(findUnhealthyProviderIds).mock.calls[0][0].map((p) => p.id)).toEqual([1]);
   });
 });

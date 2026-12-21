@@ -21,9 +21,13 @@ import {
   isHighConcurrencyModeEnabledCached,
 } from "@/lib/system-settings/proxy-runtime";
 import {
+  matchesProviderGroupScope,
+  matchesProviderGroups,
+  type ProviderGroupScope,
   parseProviderGroups,
   resolveBillingProviderGroups,
-  resolveProviderGroupsWithDefault,
+  resolvePricingProviderGroup,
+  resolveProviderGroupScope,
 } from "@/lib/utils/provider-group";
 import { isProviderActiveNow } from "@/lib/utils/provider-schedule";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
@@ -43,16 +47,12 @@ import { ProxyResponses } from "./responses";
 import type { ProxySession } from "./session";
 
 /**
- * 解析逗号分隔的分组字符串为数组
+ * key 维度的分组（用于分组优先级覆盖与计费倍率；key 为 * 或无 key 时取 user 授权分组）
  *
- * @param groupString - 逗号分隔的分组字符串
- * @returns 清理后的分组数组（去空格、去空项）
- */
-/**
- * 获取有效的供应商分组（优先级：key.providerGroup > user.providerGroup）
+ * 路由可用性不只看它：见 getProviderGroupScope（user 授权分组与 key 分组取交集）。
  *
  * @param session - 代理会话对象
- * @returns 有效分组字符串，或 null（无认证信息时）
+ * @returns 分组字符串，或 null（无认证信息时）
  */
 function getEffectiveProviderGroup(session?: ProxySession): string | null {
   if (!session?.authState) {
@@ -60,7 +60,7 @@ function getEffectiveProviderGroup(session?: ProxySession): string | null {
   }
   const { key, user } = session.authState;
   if (key) {
-    return key.providerGroup || PROVIDER_GROUP.DEFAULT;
+    return resolvePricingProviderGroup(user?.providerGroup, key.providerGroup);
   }
   if (user) {
     return user.providerGroup || PROVIDER_GROUP.DEFAULT;
@@ -69,22 +69,29 @@ function getEffectiveProviderGroup(session?: ProxySession): string | null {
 }
 
 /**
- * 检查供应商分组是否匹配用户分组（支持多分组逗号分隔）
+ * 路由可用的分组范围：供应商必须同时命中 user 授权分组与 key 分组（各自任一即可）
+ *
+ * @returns 分组范围，或 null（无认证信息时不做分组过滤）
+ */
+function getProviderGroupScope(session?: ProxySession): ProviderGroupScope | null {
+  if (!session?.authState) {
+    return null;
+  }
+  return resolveProviderGroupScope(session.authState);
+}
+
+/**
+ * 检查供应商分组是否匹配给定分组（支持多分组逗号分隔，任一命中即匹配）
  *
  * @param providerGroupTag - 供应商的 groupTag 字段（可为 null 或逗号分隔的多标签）
- * @param userGroups - 用户/密钥的分组配置（逗号分隔的多分组）
- * @returns 是否存在交集（true = 匹配）
+ * @param userGroups - 分组配置（逗号分隔的多分组）
  */
 function checkProviderGroupMatch(providerGroupTag: string | null, userGroups: string): boolean {
-  const groups = parseProviderGroups(userGroups);
+  return matchesProviderGroups(providerGroupTag, userGroups);
+}
 
-  if (groups.includes(PROVIDER_GROUP.ALL)) {
-    return true;
-  }
-
-  const providerTags = resolveProviderGroupsWithDefault(providerGroupTag);
-
-  return providerTags.some((tag) => groups.includes(tag));
+function describeGroupScope(scope: ProviderGroupScope): string {
+  return `user=${scope.userGroup};key=${scope.keyGroup}`;
 }
 
 async function resolveGroupCostMultiplierForProvider(session: ProxySession): Promise<void> {
@@ -861,8 +868,8 @@ export class ProxyProviderResolver {
     );
     if (!clientResult.allowed) return null;
 
-    const effectiveGroup = getEffectiveProviderGroup(session);
-    if (effectiveGroup && !checkProviderGroupMatch(provider.groupTag, effectiveGroup)) {
+    const groupScope = getProviderGroupScope(session);
+    if (groupScope && !matchesProviderGroupScope(provider.groupTag, groupScope)) {
       return null;
     }
 
@@ -1196,16 +1203,12 @@ export class ProxyProviderResolver {
       return null;
     }
 
-    // 修复：检查用户分组权限（严格分组隔离 + 支持多分组）
-    // Check if session provider matches user's group
-    // Priority: key.providerGroup > user.providerGroup
-    const effectiveGroup = getEffectiveProviderGroup(session);
-    const keyGroup = session?.authState?.key?.providerGroup;
-    if (effectiveGroup) {
-      // Use helper function for core group matching logic
-      // Fix #190: Support provider multi-tags (e.g. "cli,chat") matching user single-tag (e.g. "cli")
-      // Fix #281: Reject providers without groupTag when user/key has group restrictions
-      if (!checkProviderGroupMatch(provider.groupTag, effectiveGroup)) {
+    // 严格分组隔离：会话供应商必须同时命中 user 授权分组与 key 分组
+    // Fix #190: Support provider multi-tags (e.g. "cli,chat") matching user single-tag (e.g. "cli")
+    // Fix #281: Reject providers without groupTag when user/key has group restrictions
+    const groupScope = getProviderGroupScope(session);
+    if (groupScope) {
+      if (!matchesProviderGroupScope(provider.groupTag, groupScope)) {
         // Detailed logging based on specific failure reason
         if (!provider.groupTag) {
           logger.warn(
@@ -1214,8 +1217,8 @@ export class ProxyProviderResolver {
               sessionId: session.sessionId,
               providerId: provider.id,
               providerName: provider.name,
-              effectiveGroups: effectiveGroup,
-              keyGroupOverride: !!keyGroup,
+              userGroups: groupScope.userGroup,
+              keyGroups: groupScope.keyGroup,
               message:
                 "Strict group isolation: rejecting untagged provider for group-scoped user/key",
             }
@@ -1226,15 +1229,15 @@ export class ProxyProviderResolver {
             providerId: provider.id,
             providerName: provider.name,
             providerTags: provider.groupTag,
-            effectiveGroups: effectiveGroup,
-            keyGroupOverride: !!keyGroup,
+            userGroups: groupScope.userGroup,
+            keyGroups: groupScope.keyGroup,
             message: "Strict group isolation: rejecting cross-group session reuse",
           });
         }
         return null; // Reject reuse, re-select
       }
     }
-    // No auth group info (effectiveGroup is null) can reuse any provider
+    // No auth group info (groupScope is null) can reuse any provider
 
     // 会话复用也必须遵守限额（否则会绕过"达到限额即禁用"的语义）
     const spendVerdict = await ProxyProviderResolver.checkProviderSpendLimits(provider);
@@ -1291,7 +1294,8 @@ export class ProxyProviderResolver {
 
     // === Step 1: 分组预过滤（静默，用户只能看到自己分组内的供应商）===
     const effectiveGroupPick = getEffectiveProviderGroup(session);
-    const keyGroupPick = session?.authState?.key?.providerGroup;
+    const groupScopePick = getProviderGroupScope(session);
+    const groupScopeLabel = groupScopePick ? describeGroupScope(groupScopePick) : undefined;
 
     let visibleProviders = allProviders;
 
@@ -1313,23 +1317,22 @@ export class ProxyProviderResolver {
       }
     })();
 
-    if (effectiveGroupPick) {
+    if (groupScopePick) {
       const groupFiltered = allProviders.filter((p) =>
-        checkProviderGroupMatch(p.groupTag, effectiveGroupPick)
+        matchesProviderGroupScope(p.groupTag, groupScopePick)
       );
 
       if (groupFiltered.length > 0) {
         visibleProviders = groupFiltered;
         logger.debug("ProviderSelector: Group pre-filter applied (silent)", {
-          effectiveGroup: effectiveGroupPick,
-          keyGroupOverride: !!keyGroupPick,
+          groupScope: groupScopeLabel,
           originalCount: allProviders.length,
           filteredCount: groupFiltered.length,
         });
       } else {
         // 严格分组隔离：用户分组内没有供应商
         logger.error("ProviderSelector: User group has no providers", {
-          effectiveGroup: effectiveGroupPick,
+          groupScope: groupScopeLabel,
         });
         return {
           provider: null,
@@ -1339,7 +1342,7 @@ export class ProxyProviderResolver {
             targetType,
             requestedModel,
             groupFilterApplied: true,
-            userGroup: effectiveGroupPick || undefined,
+            userGroup: groupScopeLabel,
             afterGroupFilter: 0,
             beforeHealthCheck: 0,
             afterHealthCheck: 0,
@@ -1358,8 +1361,8 @@ export class ProxyProviderResolver {
       enabledProviders: 0,
       targetType, // 根据原始请求格式推断目标供应商类型（修复：不再根据模型名推断）
       requestedModel, // 新增：记录请求的模型
-      groupFilterApplied: !!effectiveGroupPick,
-      userGroup: effectiveGroupPick || undefined,
+      groupFilterApplied: !!groupScopePick,
+      userGroup: groupScopeLabel,
       beforeHealthCheck: 0,
       afterHealthCheck: 0,
       filteredProviders: [],
@@ -1604,7 +1607,7 @@ export class ProxyProviderResolver {
       totalProviders: visibleProviders.length,
       enabledCount: enabledProviders.length,
       excludedIds: excludeIds,
-      userGroup: effectiveGroupPick || "none",
+      userGroup: groupScopeLabel || "none",
       afterGroupFilter: candidateProviders.map((p) => p.name),
       afterHealthFilter: healthyProviders.length,
       filteredOut: filteredOut.map((p) => p.name),
@@ -1799,14 +1802,17 @@ export class ProxyProviderResolver {
     // 展开多协议供应商：按有效 providerType 过滤时每个 id 至多命中一个实例
     const allProviders = expandProvidersCached(await findAllProviders());
 
-    // 分组预过滤
-    const effectiveGroupPick =
-      authState?.key?.providerGroup || authState?.user?.providerGroup || null;
+    // 分组预过滤：user 授权分组与 key 分组取交集
+    const effectiveGroupPick = authState?.key
+      ? resolvePricingProviderGroup(authState.user?.providerGroup, authState.key.providerGroup)
+      : authState?.user?.providerGroup || null;
+    const groupScopePick = authState ? resolveProviderGroupScope(authState) : null;
+    const groupScopeLabel = groupScopePick ? describeGroupScope(groupScopePick) : undefined;
 
     let visibleProviders = allProviders;
-    if (effectiveGroupPick) {
+    if (groupScopePick) {
       visibleProviders = allProviders.filter((p) =>
-        checkProviderGroupMatch(p.groupTag, effectiveGroupPick)
+        matchesProviderGroupScope(p.groupTag, groupScopePick)
       );
     }
 
@@ -1831,8 +1837,8 @@ export class ProxyProviderResolver {
           enabledProviders: 0,
           targetType,
           requestedModel: "",
-          groupFilterApplied: !!effectiveGroupPick,
-          userGroup: effectiveGroupPick || undefined,
+          groupFilterApplied: !!groupScopePick,
+          userGroup: groupScopeLabel,
           beforeHealthCheck: 0,
           afterHealthCheck: 0,
           filteredProviders: [],
@@ -1861,8 +1867,8 @@ export class ProxyProviderResolver {
           enabledProviders: typeFiltered.length,
           targetType,
           requestedModel: "",
-          groupFilterApplied: !!effectiveGroupPick,
-          userGroup: effectiveGroupPick || undefined,
+          groupFilterApplied: !!groupScopePick,
+          userGroup: groupScopeLabel,
           beforeHealthCheck: typeFiltered.length,
           afterHealthCheck: 0,
           filteredProviders: filtered,
@@ -1899,8 +1905,8 @@ export class ProxyProviderResolver {
         enabledProviders: typeFiltered.length,
         targetType,
         requestedModel: "",
-        groupFilterApplied: !!effectiveGroupPick,
-        userGroup: effectiveGroupPick || undefined,
+        groupFilterApplied: !!groupScopePick,
+        userGroup: groupScopeLabel,
         beforeHealthCheck: typeFiltered.length,
         afterHealthCheck: healthyProviders.length,
         filteredProviders: [],

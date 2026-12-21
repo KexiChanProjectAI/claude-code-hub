@@ -85,9 +85,6 @@ describe("v1 action migration matrix", () => {
     ).toMatchObject({
       policy: "internal-only",
     });
-    expect(classifyActionExport("users", "syncUserProviderGroupFromKeys")).toMatchObject({
-      policy: "internal-only",
-    });
   });
 
   test("has stable entries for modules called out by the migration plan", () => {

@@ -34,10 +34,6 @@ vi.mock("@/repository/user", () => ({
   findUserById: findUserByIdMock,
 }));
 
-vi.mock("@/actions/users", () => ({
-  syncUserProviderGroupFromKeys: vi.fn(async () => undefined),
-}));
-
 const emitActionAuditMock = vi.fn();
 vi.mock("@/lib/audit/emit", () => ({
   emitActionAudit: emitActionAuditMock,
@@ -121,7 +117,7 @@ describe("removeKey action error codes", () => {
     expect(deleteKeyMock).not.toHaveBeenCalled();
   });
 
-  it("returns CANNOT_DELETE_LAST_GROUP_KEY when deleting would leave no provider group", async () => {
+  it("lets a user delete their last key in a group (user groups are an admin grant)", async () => {
     getSessionMock.mockResolvedValue({
       user: { id: 99, role: "user" },
       key: { canLoginWebUi: true },
@@ -134,18 +130,12 @@ describe("removeKey action error codes", () => {
       providerGroup: "default",
     });
     countActiveKeysByUserMock.mockResolvedValueOnce(2);
-    findKeyListMock.mockResolvedValueOnce([{ id: 42, providerGroup: "default" }]);
-    findUserByIdMock.mockResolvedValueOnce({ id: 99, providerGroup: "default" });
 
     const { removeKey } = await import("@/actions/keys");
     const result = await removeKey(42);
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.errorCode).toBe("CANNOT_DELETE_LAST_GROUP_KEY");
-      expect(result.error).toBe("CANNOT_DELETE_LAST_GROUP_KEY");
-    }
-    expect(deleteKeyMock).not.toHaveBeenCalled();
+    expect(result.ok).toBe(true);
+    expect(deleteKeyMock).toHaveBeenCalledWith(42);
   });
 
   it("returns DELETE_FAILED when the repository throws", async () => {

@@ -100,7 +100,8 @@ function buildDefaultValues(): CreateFormValues {
       isEnabled: true,
       expiresAt: undefined,
       canLoginWebUi: false,
-      providerGroup: PROVIDER_GROUP.DEFAULT,
+      // `*`: the key follows whatever groups the user is granted
+      providerGroup: PROVIDER_GROUP.ALL,
       cacheTtlPreference: "inherit" as const,
       limit5hUsd: null,
       limit5hResetMode: "rolling",
@@ -130,9 +131,7 @@ function CreateUserDialogInner({ onOpenChange, onSuccess }: CreateUserDialogProp
   const [generatedKey, setGeneratedKey] = useState<GeneratedKeyInfo | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Use shared hooks
-  const modelSuggestions = useModelSuggestions(PROVIDER_GROUP.DEFAULT);
-  const userEditTranslations = useUserTranslations({ showProviderGroup: false });
+  const userEditTranslations = useUserTranslations({ showProviderGroup: true });
   const keyEditTranslations = useKeyTranslations();
 
   const defaultValues = useMemo(() => buildDefaultValues(), []);
@@ -149,6 +148,7 @@ function CreateUserDialogInner({ onOpenChange, onSuccess }: CreateUserDialogProp
           const userRes = await createUserOnly({
             name: data.user.name,
             note: data.user.note,
+            providerGroup: normalizeProviderGroup(data.user.providerGroup),
             tags: data.user.tags,
             expiresAt: data.user.expiresAt ?? null,
             rpm: data.user.rpm,
@@ -230,6 +230,9 @@ function CreateUserDialogInner({ onOpenChange, onSuccess }: CreateUserDialogProp
 
   const currentUserDraft = form.values.user || defaultValues.user;
   const currentKeyDraft = form.values.key || defaultValues.key;
+  const modelSuggestions = useModelSuggestions(
+    normalizeProviderGroup(currentUserDraft.providerGroup)
+  );
   latestUserRef.current = form.values.user || defaultValues.user;
   latestKeyRef.current = form.values.key || defaultValues.key;
 
@@ -365,7 +368,7 @@ function CreateUserDialogInner({ onOpenChange, onSuccess }: CreateUserDialogProp
               description: currentUserDraft.note || "",
               tags: currentUserDraft.tags || [],
               expiresAt: currentUserDraft.expiresAt ?? null,
-              providerGroup: PROVIDER_GROUP.DEFAULT,
+              providerGroup: normalizeProviderGroup(currentUserDraft.providerGroup),
               rpm: currentUserDraft.rpm ?? 0,
               limit5hUsd: currentUserDraft.limit5hUsd ?? null,
               limit5hResetMode: currentUserDraft.limit5hResetMode ?? "rolling",
@@ -381,7 +384,7 @@ function CreateUserDialogInner({ onOpenChange, onSuccess }: CreateUserDialogProp
               allowedModels: currentUserDraft.allowedModels || [],
             }}
             isEnabled={true}
-            showProviderGroup={false}
+            showProviderGroup
             onChange={handleUserChange}
             translations={userEditTranslations}
             modelSuggestions={modelSuggestions}
@@ -409,6 +412,7 @@ function CreateUserDialogInner({ onOpenChange, onSuccess }: CreateUserDialogProp
               limitConcurrentSessions: currentKeyDraft.limitConcurrentSessions ?? 0,
             }}
             isAdmin={true}
+            userProviderGroup={normalizeProviderGroup(currentUserDraft.providerGroup)}
             showLimitRules={false}
             showExpireTime={false}
             onChange={handleKeyChange}

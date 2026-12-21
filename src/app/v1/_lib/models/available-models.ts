@@ -7,7 +7,7 @@ import { filterChatCapableModels } from "@/lib/model-endpoint-capability";
 import { applyProviderPrefix } from "@/lib/provider-prefix";
 import { expandProvidersCached } from "@/lib/provider-protocols/expand";
 import { createProxyAgentForProvider } from "@/lib/proxy-agent";
-import { resolveRoutingProviderGroup } from "@/lib/utils/provider-group";
+import { matchesProviderGroupScope, resolveProviderGroupScope } from "@/lib/utils/provider-group";
 import { isProviderActiveNow } from "@/lib/utils/provider-schedule";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import { findAllProviders } from "@/repository/provider";
@@ -18,7 +18,6 @@ import type {
 } from "@/types/models";
 import type { Provider } from "@/types/provider";
 import type { ClientFormat } from "../proxy/format-mapper";
-import { checkProviderGroupMatch } from "../proxy/provider-selector";
 import { isProtocolHint, PROTOCOL_HINT_HEADER } from "../unprefixed-v1-alias";
 import { authenticateApiKeyRequest as authenticateRequest } from "./authenticate-request";
 import { clientScopeForRequest, type ListingClientScope } from "./client-scope";
@@ -421,8 +420,8 @@ export async function getAvailableModelsGroupedByProviderType(
   // 多协议供应商展开为每协议一个实例，按有效 providerType 分组
   const allProviders = expandProvidersCached(await findAllProviders());
 
-  // 过滤出所有匹配的供应商（分组与调度一致：key 分组，未设置时为 default）
-  const effectiveGroup = resolveRoutingProviderGroup(authState.key.providerGroup);
+  // 过滤出所有匹配的供应商（分组与调度一致：user 授权分组与 key 分组同时命中）
+  const groupScope = resolveProviderGroupScope(authState);
   const providerTypeSet = new Set(providerTypes);
   const systemTimezone = await resolveSystemTimezone();
 
@@ -433,7 +432,7 @@ export async function getAvailableModelsGroupedByProviderType(
       !blockedForClient?.has(p.id) &&
       providerTypeSet.has(p.providerType) &&
       isProviderActiveNow(p.activeTimeStart, p.activeTimeEnd, systemTimezone) &&
-      checkProviderGroupMatch(p.groupTag, effectiveGroup)
+      matchesProviderGroupScope(p.groupTag, groupScope)
   );
 
   if (matchedProviders.length === 0) {

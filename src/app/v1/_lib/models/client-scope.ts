@@ -1,9 +1,8 @@
 import type { Context } from "hono";
 import { isClientAllowed } from "@/app/v1/_lib/proxy/client-detector";
-import { checkProviderGroupMatch } from "@/app/v1/_lib/proxy/provider-selector";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { expandProvidersCached } from "@/lib/provider-protocols/expand";
-import { resolveRoutingProviderGroup } from "@/lib/utils/provider-group";
+import { matchesProviderGroupScope, resolveProviderGroupScope } from "@/lib/utils/provider-group";
 import { findAllProviders } from "@/repository/provider";
 import type { Provider } from "@/types/provider";
 import {
@@ -33,7 +32,7 @@ export interface ListingClientScope {
 
 /** Caller identity a listing preflight needs (a subset of the proxy auth state). */
 export interface ListingAuth {
-  user: ListingPreflightUser;
+  user: ListingPreflightUser & { providerGroup: string | null };
   key: { providerGroup: string | null };
 }
 
@@ -112,12 +111,12 @@ export async function clientScopeForSession(
   if (await isListingClientRejected(subject, auth.user)) return DENIED_SCOPE;
 
   const clientScope = resolveClientScope(subject, providers);
-  const group = resolveRoutingProviderGroup(auth.key.providerGroup);
+  const groupScope = resolveProviderGroupScope(auth);
   const candidates = providers.filter(
     (p) =>
       p.isEnabled &&
       !clientScope.blockedProviderIds.has(p.id) &&
-      checkProviderGroupMatch(p.groupTag, group)
+      matchesProviderGroupScope(p.groupTag, groupScope)
   );
   const unhealthy = await findUnhealthyProviderIds(candidates);
   if (unhealthy.size === 0) return clientScope;

@@ -20,9 +20,10 @@ import { getAvailableProviderGroups } from "@/lib/api-client/v1/actions/provider
 import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
 import { useZodForm } from "@/lib/hooks/use-zod-form";
 import { getErrorMessage } from "@/lib/utils/error-messages";
-import { parseProviderGroups } from "@/lib/utils/provider-group";
+import { normalizeGroupSelection } from "@/lib/utils/provider-group";
 import { KeyFormSchema } from "@/lib/validation/schemas";
 import type { KeyDialogUserContext } from "@/types/user";
+import { KeyGroupScopeNotice } from "./key-group-scope-notice";
 
 interface AddKeyFormProps {
   userId?: number;
@@ -45,11 +46,15 @@ export function AddKeyForm({ userId, user, isAdmin = false, onSuccess }: AddKeyF
 
   // Load provider group suggestions
   useEffect(() => {
-    if (user?.id && !isAdmin) {
-      getAvailableProviderGroups(user.id).then(setProviderGroupSuggestions);
-    } else {
-      getAvailableProviderGroups().then(setProviderGroupSuggestions);
-    }
+    // `*` (follow the user's whole grant) is always offered first
+    const load =
+      user?.id && !isAdmin ? getAvailableProviderGroups(user.id) : getAvailableProviderGroups();
+    load.then((groups) =>
+      setProviderGroupSuggestions([
+        PROVIDER_GROUP.ALL,
+        ...groups.filter((group) => group !== PROVIDER_GROUP.ALL),
+      ])
+    );
   }, [isAdmin, user?.id]);
 
   const form = useZodForm({
@@ -58,7 +63,8 @@ export function AddKeyForm({ userId, user, isAdmin = false, onSuccess }: AddKeyF
       name: "",
       expiresAt: "",
       canLoginWebUi: false,
-      providerGroup: PROVIDER_GROUP.DEFAULT,
+      // `*`: the key follows whatever groups the user is granted
+      providerGroup: PROVIDER_GROUP.ALL,
       cacheTtlPreference: "inherit",
       limit5hUsd: null,
       limit5hResetMode: "rolling" as const,
@@ -127,15 +133,10 @@ export function AddKeyForm({ userId, user, isAdmin = false, onSuccess }: AddKeyF
     },
   });
 
-  // 选择分组时，自动移除 default（当有多个分组时）
+  // 选择具体分组时移除 * / default 占位；最后选 * 时只保留 *
   const handleProviderGroupChange = useCallback(
     (newValue: string) => {
-      const groups = parseProviderGroups(newValue);
-      const normalizedGroups =
-        groups.length > 1 && groups.includes(PROVIDER_GROUP.DEFAULT)
-          ? groups.filter((g) => g !== PROVIDER_GROUP.DEFAULT)
-          : groups;
-      form.setValue("providerGroup", normalizedGroups.join(","));
+      form.setValue("providerGroup", normalizeGroupSelection(newValue));
     },
     [form]
   );
@@ -222,6 +223,10 @@ export function AddKeyForm({ userId, user, isAdmin = false, onSuccess }: AddKeyF
         onChange={handleProviderGroupChange}
         error={form.getFieldProps("providerGroup").error}
         touched={form.getFieldProps("providerGroup").touched}
+      />
+      <KeyGroupScopeNotice
+        userProviderGroup={user?.providerGroup}
+        keyProviderGroup={String(form.values.providerGroup ?? "")}
       />
 
       <div className="space-y-2">

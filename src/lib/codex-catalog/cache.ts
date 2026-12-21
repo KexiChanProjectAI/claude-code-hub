@@ -1,7 +1,7 @@
 import type { ListingClientScope } from "@/app/v1/_lib/models/client-scope";
 import { getProviderCacheStats } from "@/lib/cache/provider-cache";
 import { TTLMap } from "@/lib/cache/ttl-map";
-import { resolveRoutingProviderGroup } from "@/lib/utils/provider-group";
+import { providerGroupScopeCacheKey, resolveProviderGroupScope } from "@/lib/utils/provider-group";
 
 export interface CodexCatalogAuthState {
   user: { id: number; providerGroup: string | null; allowedModels?: string[] | null };
@@ -30,17 +30,17 @@ const inFlight = new Map<string, Promise<CachedCodexCatalog>>();
 
 /**
  * The catalog depends on the codex provider set (versioned by the provider cache), the
- * effective provider group and the user-level allowedModels list. Provider edits bump the
+ * user/key provider group scope and the user-level allowedModels list. Provider edits bump the
  * provider cache version, so they invalidate catalog entries immediately.
  */
 export function buildCodexCatalogCacheKey(auth: CodexCatalogAuthState): string {
-  const effectiveGroup = resolveRoutingProviderGroup(auth.key.providerGroup);
+  const groupScope = providerGroupScopeCacheKey(resolveProviderGroupScope(auth));
   const allowed = [
     ...new Set((auth.user.allowedModels ?? []).map((model) => model.trim().toLowerCase())),
   ]
     .filter(Boolean)
     .sort();
-  return `${getProviderCacheStats().version}|${effectiveGroup}|${allowed.join(",")}|${auth.clientScope?.key ?? ""}`;
+  return `${getProviderCacheStats().version}|${groupScope}|${allowed.join(",")}|${auth.clientScope?.key ?? ""}`;
 }
 
 function isFresh(entry: CachedCodexCatalog, now = Date.now()): boolean {

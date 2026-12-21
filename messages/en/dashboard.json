@@ -1275,7 +1275,7 @@
       "placeholder": "Enter provider group tags, press Enter to add",
       "description": "Provider groups for this key (default: default).",
       "defaultDescription": "default includes providers without groupTag.",
-      "descriptionWithUserGroup": "Provider groups for this key (user groups: {group}; default: default)."
+      "descriptionWithUserGroup": "User's allowed groups: {group}. Use * to follow all of them, or pick a subset."
     },
     "cacheTtl": {
       "label": "Cache TTL Override",
@@ -1336,9 +1336,9 @@
       "description": "Used to describe the user's purpose or notes"
     },
     "providerGroup": {
-      "label": "Provider Group",
+      "label": "Allowed provider groups",
       "placeholder": "e.g., default or premium,economy",
-      "description": "User provider groups (default: default). Providers without groupTag belong to default."
+      "description": "The provider groups this user's keys may reach. Key groups only take effect within them. Untagged providers belong to default."
     },
     "tags": {
       "label": "User Tags",
@@ -2223,8 +2223,9 @@
           "placeholder": "Enter tag (press Enter to add)"
         },
         "providerGroup": {
-          "label": "Provider Group",
-          "placeholder": "default"
+          "label": "Allowed provider groups",
+          "placeholder": "default",
+          "description": "The provider groups this user's keys may reach. Key groups only take effect within them. Untagged providers belong to default."
         },
         "allowedClients": {
           "label": "Client Restrictions",
@@ -2320,7 +2321,10 @@
           "selectHint": "Select the provider group(s) this key can use (default: default).",
           "editHint": "Provider group cannot be changed for existing keys.",
           "allGroups": "Use all groups",
-          "noGroupHint": "default includes providers without groupTag."
+          "noGroupHint": "default includes providers without groupTag.",
+          "scopeHint": "User's allowed groups: {groups}. Use * to follow all of them.",
+          "outOfScope": "Not granted to this user: {groups}",
+          "noOverlap": "No overlap with the user's allowed groups ({groups}); this key will most likely reach no provider."
         },
         "cacheTtl": {
           "label": "Cache TTL Override",

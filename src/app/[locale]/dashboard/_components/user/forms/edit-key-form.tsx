@@ -34,9 +34,10 @@ import { getAvailableProviderGroups } from "@/lib/api-client/v1/actions/provider
 import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
 import { useZodForm } from "@/lib/hooks/use-zod-form";
 import { getErrorMessage } from "@/lib/utils/error-messages";
-import { parseProviderGroups } from "@/lib/utils/provider-group";
+import { normalizeGroupSelection } from "@/lib/utils/provider-group";
 import { KeyFormSchema } from "@/lib/validation/schemas";
 import type { KeyDialogUserContext } from "@/types/user";
+import { KeyGroupScopeNotice } from "./key-group-scope-notice";
 
 interface EditKeyFormProps {
   keyData?: {
@@ -84,7 +85,12 @@ export function EditKeyForm({ keyData, user, isAdmin = false, onSuccess }: EditK
     // providerGroup 为 admin-only 字段：仅管理员允许编辑 Key.providerGroup
     if (!isAdmin) return;
     getAvailableProviderGroups()
-      .then(setProviderGroupSuggestions)
+      .then((groups) =>
+        setProviderGroupSuggestions([
+          PROVIDER_GROUP.ALL,
+          ...groups.filter((group) => group !== PROVIDER_GROUP.ALL),
+        ])
+      )
       .catch((err) => {
         console.warn("[EditKeyForm] Failed to load provider group suggestions:", err);
       });
@@ -184,15 +190,10 @@ export function EditKeyForm({ keyData, user, isAdmin = false, onSuccess }: EditK
     },
   });
 
-  // 选择分组时，自动移除 default（当有多个分组时）
+  // 选择具体分组时移除 * / default 占位；最后选 * 时只保留 *
   const handleProviderGroupChange = useCallback(
     (newValue: string) => {
-      const groups = parseProviderGroups(newValue);
-      const normalizedGroups =
-        groups.length > 1 && groups.includes(PROVIDER_GROUP.DEFAULT)
-          ? groups.filter((g) => g !== PROVIDER_GROUP.DEFAULT)
-          : groups;
-      form.setValue("providerGroup", normalizedGroups.join(","));
+      form.setValue("providerGroup", normalizeGroupSelection(newValue));
     },
     [form]
   );
@@ -282,6 +283,12 @@ export function EditKeyForm({ keyData, user, isAdmin = false, onSuccess }: EditK
         touched={form.getFieldProps("providerGroup").touched}
         disabled={!isAdmin}
       />
+      {isAdmin && (
+        <KeyGroupScopeNotice
+          userProviderGroup={user?.providerGroup}
+          keyProviderGroup={String(form.values.providerGroup ?? "")}
+        />
+      )}
 
       <div className="space-y-2">
         <Label>{tKeyEdit("cacheTtl.label")}</Label>

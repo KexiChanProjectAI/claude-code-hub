@@ -541,9 +541,9 @@ export async function getAvailableProviderGroups(userId?: number): Promise<strin
       return allGroupsWithDefault;
     }
 
-    // 过滤：只返回用户配置的分组（但始终包含 default）
+    // 过滤：只返回用户被授权的分组（Key 分组必须是授权分组的子集）
     const filtered = allGroupsWithDefault.filter((group) => userGroups.includes(group));
-    return [PROVIDER_GROUP.DEFAULT, ...filtered.filter((g) => g !== PROVIDER_GROUP.DEFAULT)];
+    return filtered.length > 0 ? filtered : [PROVIDER_GROUP.DEFAULT];
   } catch (error) {
     logger.error("获取供应商分组失败:", error);
     return [PROVIDER_GROUP.DEFAULT];

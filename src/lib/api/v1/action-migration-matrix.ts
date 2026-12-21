@@ -36,10 +36,6 @@ export const ACTION_MIGRATION_MATRIX = [
     endpointFamilies: ["/api/v1/users", "/api/v1/users:batchUpdate"],
     access: "admin",
     exportPolicy: "all-action-exports",
-    excludedExports: {
-      syncUserProviderGroupFromKeys:
-        "Internal consistency helper invoked by key mutations; not a standalone public operation.",
-    },
   },
   {
     module: "keys",

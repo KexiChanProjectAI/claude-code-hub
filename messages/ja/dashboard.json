@@ -1267,7 +1267,7 @@
       "placeholder": "プロバイダーグループタグを入力し、Enterで追加",
       "description": "このキーのプロバイダーグループ(既定: default)",
       "defaultDescription": "default は groupTag 未設定のプロバイダーを含みます",
-      "descriptionWithUserGroup": "このキーのプロバイダーグループ(ユーザーのグループ: {group}、既定: default)"
+      "descriptionWithUserGroup": "ユーザーに許可されたグループ: {group}。* ですべてに従うか、一部を選びます"
     },
     "cacheTtl": {
       "label": "Cache TTL上書き",
@@ -1328,9 +1328,9 @@
       "description": "ユーザーの用途や備考情報を説明するために使用されます"
     },
     "providerGroup": {
-      "label": "プロバイダーグループ",
+      "label": "許可するプロバイダーグループ",
       "placeholder": "例: default または premium,economy",
-      "description": "ユーザーのプロバイダーグループ(既定: default)。groupTag が未設定のプロバイダーは default に属します。"
+      "description": "このユーザーのキーが使えるプロバイダーグループの上限です。キーのグループはこの範囲内でのみ有効です。グループ未設定のプロバイダーは default に属します。"
     },
     "tags": {
       "label": "ユーザータグ",
@@ -2159,8 +2159,9 @@
           "placeholder": "タグを入力(Enterで追加)"
         },
         "providerGroup": {
-          "label": "プロバイダーグループ",
-          "placeholder": "default"
+          "label": "許可するプロバイダーグループ",
+          "placeholder": "default",
+          "description": "このユーザーのキーが使えるプロバイダーグループの上限です。キーのグループはこの範囲内でのみ有効です。グループ未設定のプロバイダーは default に属します。"
         },
         "allowedClients": {
           "label": "クライアント制限",
@@ -2256,7 +2257,10 @@
           "selectHint": "このキーで使用できるプロバイダーグループを選択します。",
           "editHint": "既存のキーのグループは変更できません。",
           "allGroups": "すべてのグループを使用",
-          "noGroupHint": "default は groupTag 未設定のプロバイダーを含みます"
+          "noGroupHint": "default は groupTag 未設定のプロバイダーを含みます",
+          "scopeHint": "ユーザーに許可されたグループ: {groups}。* を指定するとすべてに従います",
+          "outOfScope": "このユーザーに許可されていないグループ: {groups}",
+          "noOverlap": "ユーザーに許可されたグループ({groups})と重なりがないため、このキーはほぼどのプロバイダーにも到達できません"
         },
         "cacheTtl": {
           "label": "Cache TTL上書き",

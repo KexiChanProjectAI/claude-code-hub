@@ -40,11 +40,6 @@ vi.mock("@/repository/user", async (importOriginal) => {
   };
 });
 
-const syncUserProviderGroupFromKeysMock = vi.fn(async () => undefined);
-vi.mock("@/actions/users", () => ({
-  syncUserProviderGroupFromKeys: syncUserProviderGroupFromKeysMock,
-}));
-
 describe("keys limit validation", () => {
   let baseUser: Record<string, unknown>;
 

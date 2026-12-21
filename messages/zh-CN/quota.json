@@ -361,7 +361,7 @@
         "placeholder": "输入供应商分组标签，按回车添加",
         "description": "供应商分组（默认：default）",
         "defaultDescription": "default 分组包含所有未设置 groupTag 的供应商",
-        "descriptionWithUserGroup": "供应商分组（默认：default；用户分组：{group}）"
+        "descriptionWithUserGroup": "用户授权分组：{group}。填 * 跟随全部授权分组，或只选其中一部分"
       },
       "submitText": "保存修改",
       "loadingText": "保存中...",

@@ -19,7 +19,8 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
 import { cn } from "@/lib/utils";
-import { parseProviderGroups } from "@/lib/utils/provider-group";
+import { normalizeGroupSelection, parseProviderGroups } from "@/lib/utils/provider-group";
+import { KeyGroupScopeNotice } from "./key-group-scope-notice";
 import { type DailyResetMode, LimitRulePicker, type LimitType } from "./limit-rule-picker";
 import { type LimitRuleDisplayItem, LimitRulesDisplay } from "./limit-rules-display";
 import { ProviderGroupSelect } from "./provider-group-select";
@@ -81,6 +82,8 @@ export interface KeyEditSectionProps {
         editHint?: string;
         allGroups?: string;
         noGroupHint?: string;
+        /** Admin hint; `{groups}` is the user's granted groups. */
+        scopeHint?: string;
       };
       cacheTtl: { label: string; options: Record<string, string> };
       enableStatus?: {
@@ -307,17 +310,16 @@ export function KeyEditSection({
     return normalizedKeyProviderGroup;
   }, [normalizedKeyProviderGroup, normalizedUserProviderGroup, userGroups]);
 
+  const adminGroupDescription = useMemo(() => {
+    const scopeHint = translations.fields.providerGroup.scopeHint;
+    if (!userProviderGroup || !scopeHint) return undefined;
+    return scopeHint.replace("{groups}", userGroups.join(", "));
+  }, [translations.fields.providerGroup.scopeHint, userProviderGroup, userGroups]);
+
   // 普通用户选择分组时，自动移除 default
   const handleUserProviderGroupChange = useCallback(
     (newValue: string) => {
-      const groups = parseProviderGroups(newValue);
-      // 如果有多个分组且包含 default，移除 default
-      if (groups.length > 1 && groups.includes(PROVIDER_GROUP.DEFAULT)) {
-        const withoutDefault = groups.filter((g) => g !== PROVIDER_GROUP.DEFAULT);
-        onChange("providerGroup", withoutDefault.join(","));
-      } else {
-        onChange("providerGroup", newValue);
-      }
+      onChange("providerGroup", normalizeGroupSelection(newValue));
     },
     [onChange]
   );
@@ -459,15 +461,22 @@ export function KeyEditSection({
         </div>
 
         {isAdmin ? (
-          <ProviderGroupSelect
-            value={keyData.providerGroup || PROVIDER_GROUP.DEFAULT}
-            onChange={(val) => onChange("providerGroup", val)}
-            disabled={false}
-            translations={{
-              label: translations.fields.providerGroup.label,
-              placeholder: translations.fields.providerGroup.placeholder,
-            }}
-          />
+          <div className="space-y-1">
+            <ProviderGroupSelect
+              value={keyData.providerGroup || PROVIDER_GROUP.DEFAULT}
+              onChange={(val) => onChange("providerGroup", val)}
+              disabled={false}
+              translations={{
+                label: translations.fields.providerGroup.label,
+                placeholder: translations.fields.providerGroup.placeholder,
+                description: adminGroupDescription,
+              }}
+            />
+            <KeyGroupScopeNotice
+              userProviderGroup={userProviderGroup}
+              keyProviderGroup={keyData.providerGroup}
+            />
+          </div>
         ) : userGroups.length > 0 ? (
           <div className="space-y-2">
             {keyData.id > 0 ? (

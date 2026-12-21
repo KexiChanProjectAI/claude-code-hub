@@ -53,14 +53,14 @@ describe("ProxyProviderResolver.selectProviderByType - /v1/models 分组隔离",
     const { provider, context } = await ProxyProviderResolver.selectProviderByType(
       {
         user: { id: 1, providerGroup: "groupA" },
-        key: { providerGroup: null },
+        key: { providerGroup: "*" },
       },
       "openai-compatible"
     );
 
     expect(provider).toBeNull();
     expect(context.groupFilterApplied).toBe(true);
-    expect(context.userGroup).toBe("groupA");
+    expect(context.userGroup).toBe("user=groupA;key=*");
     expect(context.totalProviders).toBe(0);
   });
 
@@ -92,12 +92,64 @@ describe("ProxyProviderResolver.selectProviderByType - /v1/models 分组隔离",
     const { provider } = await ProxyProviderResolver.selectProviderByType(
       {
         user: { id: 1, providerGroup: "groupA" },
-        key: { providerGroup: null },
+        key: { providerGroup: "*" },
       },
       "openai-compatible"
     );
 
     expect(provider?.id).toBe(inGroup.id);
+  });
+
+  test("供应商必须同时命中用户授权分组与 key 分组", async () => {
+    const vendorA = {
+      id: 1,
+      name: "vendor-a",
+      isEnabled: true,
+      providerType: "openai-compatible",
+      groupTag: "vendorA",
+      weight: 1,
+      priority: 0,
+      costMultiplier: 1,
+    } as unknown as Provider;
+    const vendorB = { ...vendorA, id: 2, name: "vendor-b", groupTag: "vendorB" } as Provider;
+    const vendorC = { ...vendorA, id: 3, name: "vendor-c", groupTag: "vendorC" } as Provider;
+
+    findAllProvidersMock.mockResolvedValue([vendorA, vendorB, vendorC]);
+
+    const { provider, context } = await ProxyProviderResolver.selectProviderByType(
+      {
+        user: { id: 1, providerGroup: "vendorA,vendorB" },
+        key: { providerGroup: "vendorB,vendorC" },
+      },
+      "openai-compatible"
+    );
+
+    expect(provider?.id).toBe(vendorB.id);
+    expect(context.totalProviders).toBe(1);
+  });
+
+  test("key 分组超出用户授权时，fail closed", async () => {
+    const vendorC = {
+      id: 3,
+      name: "vendor-c",
+      isEnabled: true,
+      providerType: "openai-compatible",
+      groupTag: "vendorC",
+      weight: 1,
+      priority: 0,
+      costMultiplier: 1,
+    } as unknown as Provider;
+    findAllProvidersMock.mockResolvedValue([vendorC]);
+
+    const { provider } = await ProxyProviderResolver.selectProviderByType(
+      {
+        user: { id: 1, providerGroup: "vendorA" },
+        key: { providerGroup: "vendorC" },
+      },
+      "openai-compatible"
+    );
+
+    expect(provider).toBeNull();
   });
 });
 

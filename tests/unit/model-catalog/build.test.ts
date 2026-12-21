@@ -219,19 +219,19 @@ describe("buildModelCatalog", () => {
 });
 
 describe("buildCatalogCacheKey", () => {
-  it("uses the routing group (key group, else default) and normalizes allowed models", () => {
+  it("uses the user/key group scope (each defaulting to default) and normalizes allowed models", () => {
     expect(
       buildCatalogCacheKey({
         user: { id: 1, providerGroup: "a", allowedModels: ["GPT-5", " claude ", "gpt-5", ""] },
         key: { providerGroup: "b" },
       })
-    ).toBe("b|claude,gpt-5|");
+    ).toBe("a&b|claude,gpt-5|");
     expect(
       buildCatalogCacheKey({ user: { id: 1, providerGroup: null }, key: { providerGroup: null } })
-    ).toBe("default||");
-    // The router ignores the user's group once a key is resolved; so does the cache key.
+    ).toBe("default&default||");
+    // The router intersects the user's grant with the key's groups; so does the cache key.
     expect(
-      buildCatalogCacheKey({ user: { id: 1, providerGroup: "a" }, key: { providerGroup: null } })
-    ).toBe("default||");
+      buildCatalogCacheKey({ user: { id: 1, providerGroup: "b,a" }, key: { providerGroup: null } })
+    ).toBe("a,b&default||");
   });
 });

@@ -361,7 +361,7 @@
         "placeholder": "Enter provider group tags, press Enter to add",
         "description": "Provider groups for this key (default: default).",
         "defaultDescription": "default includes providers without groupTag.",
-        "descriptionWithUserGroup": "Provider groups for this key (user groups: {group}; default: default)."
+        "descriptionWithUserGroup": "User's allowed groups: {group}. Use * to follow all of them, or pick a subset."
       },
       "submitText": "Save Changes",
       "loadingText": "Saving...",

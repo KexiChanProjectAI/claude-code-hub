@@ -1276,7 +1276,7 @@
       "placeholder": "输入供应商分组标签，按回车添加",
       "description": "供应商分组（默认：default）",
       "defaultDescription": "default 分组包含所有未设置 groupTag 的供应商",
-      "descriptionWithUserGroup": "供应商分组（默认：default；用户分组：{group}）"
+      "descriptionWithUserGroup": "用户授权分组：{group}。填 * 跟随全部授权分组，或只选其中一部分"
     },
     "cacheTtl": {
       "label": "Cache TTL 覆写",
@@ -1337,9 +1337,9 @@
       "description": "用于描述用户的用途或备注信息"
     },
     "providerGroup": {
-      "label": "供应商分组",
+      "label": "授权供应商分组",
       "placeholder": "例如：default 或 premium,economy",
-      "description": "用户供应商分组（默认：default）。default 分组包含所有未设置 groupTag 的供应商。"
+      "description": "此用户可访问的供应商分组上限，密钥分组只在此范围内生效。未分组的供应商属于 default。"
     },
     "tags": {
       "label": "用户标签",
@@ -2182,8 +2182,9 @@
           "placeholder": "输入标签（回车添加）"
         },
         "providerGroup": {
-          "label": "供应商分组",
-          "placeholder": "default"
+          "label": "授权供应商分组",
+          "placeholder": "default",
+          "description": "此用户可访问的供应商分组上限，密钥分组只在此范围内生效。未分组的供应商属于 default。"
         },
         "allowedClients": {
           "label": "客户端限制",
@@ -2279,7 +2280,10 @@
           "selectHint": "选择此 Key 可使用的供应商分组",
           "editHint": "已有密钥的分组不可修改",
           "allGroups": "使用全部分组",
-          "noGroupHint": "default 分组包含所有未设置 groupTag 的供应商"
+          "noGroupHint": "default 分组包含所有未设置 groupTag 的供应商",
+          "scopeHint": "用户授权分组：{groups}。填 * 跟随全部授权分组",
+          "outOfScope": "以下分组未授权给此用户：{groups}",
+          "noOverlap": "与用户授权分组（{groups}）没有重合，此密钥很可能无法访问任何供应商"
         },
         "cacheTtl": {
           "label": "Cache TTL 覆写",

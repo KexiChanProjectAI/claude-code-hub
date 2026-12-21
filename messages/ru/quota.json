@@ -361,7 +361,7 @@
         "placeholder": "Введите теги групп провайдеров и нажмите Enter",
         "description": "Группы провайдеров для этого ключа (по умолчанию: default).",
         "defaultDescription": "default включает провайдеров без groupTag.",
-        "descriptionWithUserGroup": "Группы провайдеров для этого ключа (группы пользователя: {group}; по умолчанию: default)."
+        "descriptionWithUserGroup": "Разрешённые группы пользователя: {group}. Укажите *, чтобы использовать их все, или выберите часть."
       },
       "submitText": "Сохранить изменения",
       "loadingText": "Сохранение...",

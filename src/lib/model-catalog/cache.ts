@@ -1,11 +1,11 @@
 import { TTLMap } from "@/lib/cache/ttl-map";
-import { resolveRoutingProviderGroup } from "@/lib/utils/provider-group";
+import { providerGroupScopeCacheKey, resolveProviderGroupScope } from "@/lib/utils/provider-group";
 import type { CatalogAuthState, ModelCatalog } from "./types";
 
 export type CachedCatalog = Omit<ModelCatalog, "notes">;
 
 /**
- * The enumerated catalog depends only on the effective provider group and the user-level
+ * The enumerated catalog depends only on the user/key provider group scope and the user-level
  * allowedModels list (plus global provider/price state), so keys sharing those values share an
  * entry. Provider, price and allowedModels edits converge within the TTL.
  */
@@ -18,13 +18,13 @@ const cache = new TTLMap<string, CachedCatalog>({
 const inFlight = new Map<string, Promise<CachedCatalog>>();
 
 export function buildCatalogCacheKey(auth: CatalogAuthState): string {
-  const effectiveGroup = resolveRoutingProviderGroup(auth.key.providerGroup);
+  const groupScope = providerGroupScopeCacheKey(resolveProviderGroupScope(auth));
   const allowed = [
     ...new Set((auth.user.allowedModels ?? []).map((model) => model.trim().toLowerCase())),
   ]
     .filter(Boolean)
     .sort();
-  return `${effectiveGroup}|${allowed.join(",")}|${auth.clientScope?.key ?? ""}`;
+  return `${groupScope}|${allowed.join(",")}|${auth.clientScope?.key ?? ""}`;
 }
 
 /** Read-through with single-flight so concurrent misses for one key build once. */

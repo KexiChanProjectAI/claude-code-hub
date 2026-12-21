@@ -28,6 +28,7 @@ export interface KeyEditTranslations {
       editHint: string;
       allGroups: string;
       noGroupHint: string;
+      scopeHint: string;
     };
     cacheTtl: {
       label: string;
@@ -159,6 +160,7 @@ export function useKeyTranslations(): KeyEditTranslations {
           editHint: t("keyEditSection.fields.providerGroup.editHint"),
           allGroups: t("keyEditSection.fields.providerGroup.allGroups"),
           noGroupHint: t("keyEditSection.fields.providerGroup.noGroupHint"),
+          scopeHint: t("keyEditSection.fields.providerGroup.scopeHint"),
         },
         cacheTtl: {
           label: t("keyEditSection.fields.cacheTtl.label"),

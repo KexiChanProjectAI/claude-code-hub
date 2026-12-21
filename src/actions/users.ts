@@ -8,7 +8,6 @@ import { db } from "@/drizzle/db";
 import { users as usersTable } from "@/drizzle/schema";
 import { emitActionAudit } from "@/lib/audit/emit";
 import { getSession } from "@/lib/auth";
-import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
 import { logger } from "@/lib/logger";
 import { getUnauthorizedFields } from "@/lib/permissions/user-field-permissions";
 import { clipStartByResetAt, resolveUser5hCostResetAt } from "@/lib/rate-limit/cost-reset-utils";
@@ -17,7 +16,7 @@ import { invalidateCachedUser } from "@/lib/security/api-key-auth-cache";
 import type { UserStatisticsResetRecord } from "@/lib/user-statistics-reset/types";
 import { parseDateInputAsTimezone } from "@/lib/utils/date-input";
 import { ERROR_CODES } from "@/lib/utils/error-messages";
-import { normalizeProviderGroup, parseProviderGroups } from "@/lib/utils/provider-group";
+import { normalizeProviderGroup } from "@/lib/utils/provider-group";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import { maskKey } from "@/lib/utils/validation";
 import { formatZodError } from "@/lib/utils/zod-i18n";
@@ -426,34 +425,6 @@ async function validateExpiresAt(
   }
 
   return null;
-}
-
-/**
- * 根据用户名下所有 Key 的分组自动同步用户分组
- * 用户分组 = Key 分组的并集
- * 注意：该同步仅在 Key 变更（新增/编辑/删除）时由 Key Actions 触发。
- * @param userId - 用户 ID
- */
-export async function syncUserProviderGroupFromKeys(userId: number): Promise<void> {
-  // Note: This function intentionally does NOT catch errors.
-  // Callers (addKey, editKey, removeKey, batchUpdateKeys) have their own error handling
-  // and should fail explicitly if provider group sync fails to maintain data consistency.
-  const keys = await findKeyList(userId);
-  const allGroups = new Set<string>();
-
-  for (const key of keys) {
-    // NOTE(#400): Key.providerGroup is now required (no more null semantics).
-    // For backward compatibility, treat null/empty as "default".
-    const group = key.providerGroup || PROVIDER_GROUP.DEFAULT;
-    parseProviderGroups(group).forEach((g) => allGroups.add(g));
-  }
-
-  const newProviderGroup =
-    allGroups.size > 0 ? Array.from(allGroups).sort().join(",") : PROVIDER_GROUP.DEFAULT;
-  await updateUser(userId, { providerGroup: newProviderGroup });
-  logger.info(
-    `[UserAction] Synced user provider group: userId=${userId}, groups=${newProviderGroup}`
-  );
 }
 
 // 获取用户数据
@@ -1831,7 +1802,7 @@ export async function editUser(
       }).catch(() => null);
     }
 
-    // 用户分组由 Key 分组自动计算，不再需要级联更新 Key 的 providerGroup
+    // 用户分组是授权上限：路由时与 key 分组取交集，无需级联更新 Key 的 providerGroup
 
     revalidatePath("/dashboard");
     const afterUser = await safeFindUser(userId);

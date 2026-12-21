@@ -1,9 +1,16 @@
 import { describe, expect, test } from "vitest";
 import {
+  analyzeKeyGroupScope,
+  matchesProviderGroupScope,
+  matchesProviderGroups,
+  normalizeGroupSelection,
   normalizeProviderGroup,
   normalizeProviderGroupTag,
   parseProviderGroups,
+  providerGroupScopeCacheKey,
   resolveBillingProviderGroups,
+  resolvePricingProviderGroup,
+  resolveProviderGroupScope,
   resolveProviderGroupsWithDefault,
 } from "./provider-group";
 
@@ -62,5 +69,101 @@ describe("provider-group utils", () => {
 
   test("无交集且无通配权限时不应选择无关分组倍率", () => {
     expect(resolveBillingProviderGroups("group-b", "group-a")).toEqual([]);
+  });
+
+  describe("user grant x key group scope", () => {
+    test("matchesProviderGroups: any listed group matches; * matches all; untagged is default", () => {
+      expect(matchesProviderGroups("vendorA", "vendorA,vendorB")).toBe(true);
+      expect(matchesProviderGroups("vendorC", "vendorA,vendorB")).toBe(false);
+      expect(matchesProviderGroups("vendorC", "*")).toBe(true);
+      expect(matchesProviderGroups(null, "default")).toBe(true);
+      expect(matchesProviderGroups(null, "vendorA")).toBe(false);
+    });
+
+    test("resolveProviderGroupScope normalizes both sides and defaults empty values", () => {
+      expect(
+        resolveProviderGroupScope({
+          user: { providerGroup: "vendorB，vendorA" },
+          key: { providerGroup: null },
+        })
+      ).toEqual({ userGroup: "vendorA,vendorB", keyGroup: "default" });
+      expect(resolveProviderGroupScope({ user: null, key: null })).toEqual({
+        userGroup: "default",
+        keyGroup: "default",
+      });
+    });
+
+    test("a provider must match both the user grant and the key groups", () => {
+      const scope = resolveProviderGroupScope({
+        user: { providerGroup: "vendorA,vendorB" },
+        key: { providerGroup: "vendorB,vendorC" },
+      });
+      expect(matchesProviderGroupScope("vendorA", scope)).toBe(false);
+      expect(matchesProviderGroupScope("vendorB", scope)).toBe(true);
+      expect(matchesProviderGroupScope("vendorC", scope)).toBe(false);
+      expect(matchesProviderGroupScope("vendorB,vendorC", scope)).toBe(true);
+      // Each side may match a different tag of a multi-tag provider.
+      expect(matchesProviderGroupScope("vendorA,vendorC", scope)).toBe(true);
+    });
+
+    test("* on either side defers to the other side", () => {
+      const keyFollowsGrant = resolveProviderGroupScope({
+        user: { providerGroup: "vendorA" },
+        key: { providerGroup: "*" },
+      });
+      expect(matchesProviderGroupScope("vendorA", keyFollowsGrant)).toBe(true);
+      expect(matchesProviderGroupScope("vendorB", keyFollowsGrant)).toBe(false);
+
+      const unrestrictedUser = resolveProviderGroupScope({
+        user: { providerGroup: "*" },
+        key: { providerGroup: "vendorB" },
+      });
+      expect(matchesProviderGroupScope("vendorB", unrestrictedUser)).toBe(true);
+      expect(matchesProviderGroupScope("vendorA", unrestrictedUser)).toBe(false);
+    });
+
+    test("providerGroupScopeCacheKey distinguishes user and key sides", () => {
+      expect(providerGroupScopeCacheKey({ userGroup: "a", keyGroup: "b" })).toBe("a&b");
+      expect(providerGroupScopeCacheKey({ userGroup: "b", keyGroup: "a" })).toBe("b&a");
+    });
+  });
+
+  describe("admin-facing helpers", () => {
+    test("analyzeKeyGroupScope reports ungranted key groups and empty overlap", () => {
+      expect(analyzeKeyGroupScope("vendorA,vendorB", "vendorB")).toEqual({
+        outOfScope: [],
+        noOverlap: false,
+      });
+      expect(analyzeKeyGroupScope("vendorA,vendorB", "vendorB,vendorC")).toEqual({
+        outOfScope: ["vendorC"],
+        noOverlap: false,
+      });
+      expect(analyzeKeyGroupScope("vendorA", "vendorC")).toEqual({
+        outOfScope: ["vendorC"],
+        noOverlap: true,
+      });
+      // A key left on default for a vendor-only user is the common dead-key case.
+      expect(analyzeKeyGroupScope("vendorA", null)).toEqual({
+        outOfScope: ["default"],
+        noOverlap: true,
+      });
+      expect(analyzeKeyGroupScope("vendorA", "*")).toEqual({ outOfScope: [], noOverlap: false });
+      expect(analyzeKeyGroupScope("*", "vendorZ")).toEqual({ outOfScope: [], noOverlap: false });
+    });
+
+    test("resolvePricingProviderGroup uses the user grant only when the key follows it", () => {
+      expect(resolvePricingProviderGroup("vendorA,vendorB", "vendorB")).toBe("vendorB");
+      expect(resolvePricingProviderGroup("vendorA,vendorB", "*")).toBe("vendorA,vendorB");
+      expect(resolvePricingProviderGroup(null, "*")).toBe("default");
+      expect(resolvePricingProviderGroup("vendorA", null)).toBe("default");
+    });
+
+    test("normalizeGroupSelection: a concrete pick drops placeholders, a final * wins", () => {
+      expect(normalizeGroupSelection("*,vendorA")).toBe("vendorA");
+      expect(normalizeGroupSelection("default,vendorA")).toBe("vendorA");
+      expect(normalizeGroupSelection("vendorA,vendorB,*")).toBe("*");
+      expect(normalizeGroupSelection("vendorA")).toBe("vendorA");
+      expect(normalizeGroupSelection("")).toBe("");
+    });
   });
 });

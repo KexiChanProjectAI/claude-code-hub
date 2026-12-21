@@ -5,8 +5,7 @@ import { toast } from "sonner";
 import { TagInputField } from "@/components/form/form-field";
 import type { TagInputSuggestion } from "@/components/ui/tag-input";
 import { getProviderGroupsWithCount } from "@/lib/api-client/v1/actions/providers";
-import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
-import { parseProviderGroups } from "@/lib/utils/provider-group";
+import { normalizeGroupSelection } from "@/lib/utils/provider-group";
 
 export interface ProviderGroupSelectProps {
   /** Comma-separated group tags. */
@@ -105,17 +104,10 @@ export function ProviderGroupSelect({
     return base;
   }, [translations, isLoading]);
 
-  // 选择新分组后自动移除 "default"
+  // 选择具体分组时移除 * / default 占位；最后选 * 时只保留 *
   const handleChange = useCallback(
     (newValue: string) => {
-      const groupList = parseProviderGroups(newValue);
-      // 如果有多个分组且包含 default，移除 default
-      if (groupList.length > 1 && groupList.includes(PROVIDER_GROUP.DEFAULT)) {
-        const withoutDefault = groupList.filter((g) => g !== PROVIDER_GROUP.DEFAULT);
-        onChange(withoutDefault.join(","));
-      } else {
-        onChange(newValue);
-      }
+      onChange(normalizeGroupSelection(newValue));
     },
     [onChange]
   );

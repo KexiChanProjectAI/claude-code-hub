@@ -26,6 +26,7 @@ export interface UserEditTranslations {
     providerGroup?: {
       label: string;
       placeholder: string;
+      description?: string;
       providersSuffix?: string;
       tagInputErrors?: {
         empty?: string;
@@ -202,6 +203,7 @@ export function useUserTranslations(
           ? {
               label: t("userEditSection.fields.providerGroup.label"),
               placeholder: t("userEditSection.fields.providerGroup.placeholder"),
+              description: t("userEditSection.fields.providerGroup.description"),
               providersSuffix: t("providerGroupSelect.providersSuffix"),
               tagInputErrors: {
                 empty: tUi("emptyTag"),

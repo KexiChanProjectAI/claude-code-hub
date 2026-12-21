@@ -338,7 +338,7 @@
         "placeholder": "プロバイダーグループタグを入力し、Enterで追加",
         "description": "このキーのプロバイダーグループ（既定: default）",
         "defaultDescription": "default は groupTag 未設定のプロバイダーを含みます",
-        "descriptionWithUserGroup": "このキーのプロバイダーグループ（ユーザーのグループ: {group}、既定: default）"
+        "descriptionWithUserGroup": "ユーザーに許可されたグループ: {group}。* ですべてに従うか、一部を選びます"
       },
       "submitText": "変更を保存",
       "loadingText": "保存中...",

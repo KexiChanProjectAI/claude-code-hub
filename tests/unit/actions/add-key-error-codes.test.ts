@@ -37,10 +37,6 @@ vi.mock("@/repository/user", () => ({
   findUserById: findUserByIdMock,
 }));
 
-vi.mock("@/actions/users", () => ({
-  syncUserProviderGroupFromKeys: vi.fn(async () => undefined),
-}));
-
 vi.mock("@/lib/audit/emit", () => ({
   emitActionAudit: vi.fn(),
 }));

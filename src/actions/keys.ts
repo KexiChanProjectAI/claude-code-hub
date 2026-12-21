@@ -33,7 +33,7 @@ import {
 } from "@/repository/key";
 import type { Key } from "@/types/key";
 import type { ActionResult } from "./types";
-import { type BatchUpdateResult, syncUserProviderGroupFromKeys } from "./users";
+import type { BatchUpdateResult } from "./users";
 
 // U02: key 写操作的会话级守卫。REST read 层与 legacy adapter 的 scoped 上下文
 // 会放行 canLoginWebUi=false 的只读会话；写操作必须是管理员或完整 Web 会话，
@@ -54,10 +54,13 @@ function denyKeyWriteForReadOnlySession(
 
 type TranslationFunction = (key: string, values?: Record<string, string>) => string;
 
+/**
+ * Non-admin keys may only name groups the user was granted. Routing intersects the user's grant
+ * with the key's groups anyway, so this only rejects keys that would carry dead groups.
+ */
 function validateNonAdminProviderGroup(
   userProviderGroup: string,
   requestedProviderGroup: string,
-  options: { hasDefaultKey: boolean },
   tError: TranslationFunction
 ): string {
   const userGroups = parseProviderGroups(userProviderGroup);
@@ -69,11 +72,10 @@ function validateNonAdminProviderGroup(
 
   const userGroupSet = new Set(userGroups);
 
-  if (requestedGroups.includes(PROVIDER_GROUP.DEFAULT) && !options.hasDefaultKey) {
-    throw new Error(tError("NO_DEFAULT_GROUP_PERMISSION"));
-  }
-
-  const invalidGroups = requestedGroups.filter((g) => !userGroupSet.has(g));
+  // `*` on a key means "every group the user is granted"; routing intersects it with the grant.
+  const invalidGroups = requestedGroups.filter(
+    (g) => g !== PROVIDER_GROUP.ALL && !userGroupSet.has(g)
+  );
   if (invalidGroups.length > 0) {
     throw new Error(tError("NO_GROUP_PERMISSION", { groups: invalidGroups.join(", ") }));
   }
@@ -126,10 +128,10 @@ export async function addKey(data: {
   cacheTtlPreference?: "inherit" | "5m" | "1h";
 }): Promise<ActionResult<{ id: number; generatedKey: string; name: string }>> {
   try {
-    // NOTE(#400): providerGroup 安全模型（废弃 null 语义）：
+    // providerGroup 安全模型：
     // - Key.providerGroup 必须显式存储（默认 "default"），不再允许 null
-    // - 非管理员创建 Key 时，requested providerGroup 必须是用户现有分组的子集
-    // - 非管理员若要创建包含 default 的 Key，必须已拥有 default 分组的 Key
+    // - 用户分组（user.providerGroup）是管理员授予的权限；路由时 user 分组与 key 分组取交集
+    // - 非管理员创建 Key 时，requested providerGroup 必须是用户授权分组的子集
 
     const tError = await getTranslations("errors");
 
@@ -152,7 +154,7 @@ export async function addKey(data: {
 
     const isAdmin = session.user.role === "admin";
 
-    // 非 admin 创建 Key 时的分组验证：providerGroup 必须是用户现有分组的子集
+    // 非 admin 创建 Key 时的分组验证：providerGroup 必须是用户授权分组的子集
     const { findUserById } = await import("@/repository/user");
     const user = await findUserById(data.userId);
     if (!user) {
@@ -166,19 +168,9 @@ export async function addKey(data: {
     if (isAdmin) {
       providerGroupForKey = requestedProviderGroup;
     } else {
-      // NOTE(#400): Security - require an existing default-group key before allowing default
-      const userKeys = await findKeyList(data.userId);
-      const hasDefaultKey = userKeys.some((k) =>
-        parseProviderGroups(normalizeProviderGroup(k.providerGroup)).includes(
-          PROVIDER_GROUP.DEFAULT
-        )
-      );
       providerGroupForKey = validateNonAdminProviderGroup(
         userProviderGroup,
         requestedProviderGroup,
-        {
-          hasDefaultKey,
-        },
         tError
       );
     }
@@ -369,11 +361,6 @@ export async function addKey(data: {
       cache_ttl_preference: validatedData.cacheTtlPreference,
     });
 
-    // 自动同步用户分组（用户分组 = Key 分组并集）
-    if (session.user.role === "admin") {
-      await syncUserProviderGroupFromKeys(data.userId);
-    }
-
     revalidatePath("/dashboard");
 
     emitActionAudit({
@@ -447,10 +434,8 @@ export async function editKey(
   }
 ): Promise<ActionResult> {
   try {
-    // providerGroup 为 admin-only 字段：
-    // - 普通用户不能在 Key 上设置/修改 providerGroup（防止绕过分组隔离）
-    // - 用户分组由 Key 分组自动计算（见 syncUserProviderGroupFromKeys）
-    // - syncUserProviderGroupFromKeys 仅在 Key 变更时触发（create/edit/delete）
+    // providerGroup 为 admin-only 字段：普通用户不能在 Key 上设置/修改 providerGroup。
+    // 路由时 key 分组与用户授权分组取交集，key 分组超出授权的部分不生效。
 
     const tError = await getTranslations("errors");
 
@@ -631,8 +616,6 @@ export async function editKey(
       };
     }
 
-    // 移除 providerGroup 子集校验（用户分组由 Key 分组自动计算）
-
     // 转换 expiresAt（按系统时区解析）：
     // - 未携带 expiresAt：不更新该字段
     // - 携带 expiresAt 但为空：清除（永不过期）
@@ -656,11 +639,6 @@ export async function editKey(
     }
 
     const isAdmin = session.user.role === "admin";
-    const prevProviderGroup = normalizeProviderGroup(key.providerGroup);
-    const nextProviderGroup =
-      isAdmin && providerGroupProvided ? normalizeProviderGroup(validatedData.providerGroup) : null;
-    const providerGroupChanged =
-      isAdmin && providerGroupProvided && nextProviderGroup !== prevProviderGroup;
 
     await updateKey(keyId, {
       name: validatedData.name,
@@ -688,11 +666,6 @@ export async function editKey(
         ? { cache_ttl_preference: validatedData.cacheTtlPreference }
         : {}),
     });
-
-    // 自动同步用户分组（用户分组 = Key 分组并集）
-    if (providerGroupChanged) {
-      await syncUserProviderGroupFromKeys(key.userId);
-    }
 
     if (hasLimit5hResetModeField && validatedData.limit5hResetMode !== key.limit5hResetMode) {
       const { clearSingleKeyCostCache } = await import("@/lib/redis/cost-cache-cleanup");
@@ -823,34 +796,7 @@ export async function removeKey(keyId: number): Promise<ActionResult> {
       }
     }
 
-    // 非 admin 删除时的额外检查：确保删除后用户仍有分组（防止分组被清空从而绕过限制）
-    if (session.user.role !== "admin") {
-      const userKeys = await findKeyList(key.userId);
-
-      const remainingGroups = new Set<string>();
-      for (const k of userKeys) {
-        if (k.id === keyId) continue;
-        const group = k.providerGroup || PROVIDER_GROUP.DEFAULT;
-        parseProviderGroups(group).forEach((g) => remainingGroups.add(g));
-      }
-
-      const { findUserById } = await import("@/repository/user");
-      const user = await findUserById(key.userId);
-      const currentGroups = parseProviderGroups(normalizeProviderGroup(user?.providerGroup));
-
-      if (currentGroups.length > 0 && remainingGroups.size === 0) {
-        return {
-          ok: false,
-          error: tError("CANNOT_DELETE_LAST_GROUP_KEY"),
-          errorCode: ERROR_CODES.CANNOT_DELETE_LAST_GROUP_KEY,
-        };
-      }
-    }
-
     await deleteKey(keyId);
-
-    // 自动同步用户分组（删除 Key 后用户分组可能变化）
-    await syncUserProviderGroupFromKeys(key.userId);
 
     revalidatePath("/dashboard");
     emitActionAudit({
@@ -1484,11 +1430,6 @@ export async function batchUpdateKeys(
         }
       }
     });
-
-    // 同步用户分组（用户分组 = Key 分组并集）
-    if (normalizedProviderGroup !== undefined && affectedUserIds.length > 0) {
-      await Promise.all(affectedUserIds.map((userId) => syncUserProviderGroupFromKeys(userId)));
-    }
 
     if (updates.limit5hResetMode !== undefined && affectedKeys.length > 0) {
       const { clearSingleKeyCostCache } = await import("@/lib/redis/cost-cache-cleanup");

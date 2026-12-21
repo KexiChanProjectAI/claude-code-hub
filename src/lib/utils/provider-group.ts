@@ -91,10 +91,103 @@ export function resolveBillingProviderGroups(
 }
 
 /**
- * Provider group the router schedules a key in: the key's own group, else `default`. The user's
- * group is not consulted once a key is resolved (ProviderSelector.getEffectiveProviderGroup), so
- * model listings and their caches must use the same value.
+ * Whether a provider's groupTag matches any of the given groups (comma separated).
+ * `*` matches every provider; an untagged provider belongs only to `default`.
  */
-export function resolveRoutingProviderGroup(keyProviderGroup: string | null | undefined): string {
-  return keyProviderGroup || PROVIDER_GROUP.DEFAULT;
+export function matchesProviderGroups(providerGroupTag: unknown, groupsValue: unknown): boolean {
+  const groups = parseProviderGroups(groupsValue);
+  if (groups.includes(PROVIDER_GROUP.ALL)) {
+    return true;
+  }
+
+  const providerTags = resolveProviderGroupsWithDefault(providerGroupTag);
+  return providerTags.some((tag) => groups.includes(tag));
+}
+
+/**
+ * The provider groups a request may be routed to.
+ *
+ * `userGroup` is what an admin granted the user; `keyGroup` narrows it for one key. A provider
+ * is usable only when it matches both (the intersection of the two provider sets). Either side
+ * left empty falls back to `default`.
+ */
+export interface ProviderGroupScope {
+  userGroup: string;
+  keyGroup: string;
+}
+
+interface ProviderGroupScopeAuth {
+  user?: { providerGroup?: string | null } | null;
+  key?: { providerGroup?: string | null } | null;
+}
+
+export function resolveProviderGroupScope(auth: ProviderGroupScopeAuth): ProviderGroupScope {
+  return {
+    userGroup: normalizeProviderGroup(auth.user?.providerGroup),
+    keyGroup: normalizeProviderGroup(auth.key?.providerGroup),
+  };
+}
+
+export function matchesProviderGroupScope(
+  providerGroupTag: unknown,
+  scope: ProviderGroupScope
+): boolean {
+  return (
+    matchesProviderGroups(providerGroupTag, scope.userGroup) &&
+    matchesProviderGroups(providerGroupTag, scope.keyGroup)
+  );
+}
+
+/** Stable cache-key fragment for a scope (listings and catalogs are cached per scope). */
+export function providerGroupScopeCacheKey(scope: ProviderGroupScope): string {
+  return `${scope.userGroup}&${scope.keyGroup}`;
+}
+
+/**
+ * How a key's groups sit inside the user's grant, for admin-facing warnings.
+ * - `outOfScope`: key groups the user is not granted (each side's `*` excluded)
+ * - `noOverlap`: no key group is granted, so the key reaches only providers that happen to be
+ *   tagged with both a granted group and one of the key's groups (usually none)
+ */
+export function analyzeKeyGroupScope(
+  userGroupValue: unknown,
+  keyGroupValue: unknown
+): { outOfScope: string[]; noOverlap: boolean } {
+  const userGroups = parseProviderGroups(normalizeProviderGroup(userGroupValue));
+  const keyGroups = parseProviderGroups(normalizeProviderGroup(keyGroupValue));
+  if (userGroups.includes(PROVIDER_GROUP.ALL) || keyGroups.includes(PROVIDER_GROUP.ALL)) {
+    return { outOfScope: [], noOverlap: false };
+  }
+
+  const granted = new Set(userGroups);
+  const outOfScope = keyGroups.filter((group) => !granted.has(group));
+  return { outOfScope, noOverlap: outOfScope.length === keyGroups.length };
+}
+
+/**
+ * Group used for per-group priority overrides and billing multipliers: the key's groups, or
+ * the user's grant when the key follows it with `*`.
+ */
+export function resolvePricingProviderGroup(
+  userGroupValue: string | null | undefined,
+  keyGroupValue: string | null | undefined
+): string {
+  const keyGroup = keyGroupValue || PROVIDER_GROUP.DEFAULT;
+  if (parseProviderGroups(keyGroup).includes(PROVIDER_GROUP.ALL)) {
+    return userGroupValue || PROVIDER_GROUP.DEFAULT;
+  }
+  return keyGroup;
+}
+
+/**
+ * Normalize a tag-input group selection: picking `*` last collapses to `*`; picking a concrete
+ * group drops the `*` / `default` placeholders.
+ */
+export function normalizeGroupSelection(value: string): string {
+  const groups = parseProviderGroups(value);
+  if (groups.length <= 1) return groups.join(",");
+  if (groups[groups.length - 1] === PROVIDER_GROUP.ALL) return PROVIDER_GROUP.ALL;
+  return groups
+    .filter((group) => group !== PROVIDER_GROUP.ALL && group !== PROVIDER_GROUP.DEFAULT)
+    .join(",");
 }
