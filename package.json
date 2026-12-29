@@ -154,8 +154,8 @@
     "@types/semver": "^7.8.0",
     "@types/ws": "^8.18.2",
     "@typescript/native-preview": "7.0.0-dev.20260707.2",
-    "@vitest/coverage-v8": "^5.0.5",
-    "@vitest/ui": "^5.0.5",
+    "@vitest/coverage-v8": "^5.1.2",
+    "@vitest/ui": "^5.1.2",
     "bun-types": "^1.4.3",
     "drizzle-kit": "^0.31.11",
     "happy-dom": "^21.0.4",
@@ -164,6 +164,10 @@
     "tailwindcss": "^4.3.3",
     "typescript": "6.0.3",
     "typescript-7": "npm:typescript@7.0.2",
-    "vitest": "^5.0.5"
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "vite": "^8.4.6"
   }
 }
