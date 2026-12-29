@@ -854,6 +854,7 @@ export function commitHedgeWinner(
             typeof loserRequest.service_tier === "string" ? loserRequest.service_tier : null,
           context1mApplied: session.getContext1mApplied(),
           groupCostMultiplier: session.getGroupCostMultiplier(),
+          cacheTtlResolved: session.getCacheTtlResolved(),
         });
       }
     }
@@ -903,6 +904,7 @@ export function commitHedgeWinner(
             allContent: result.meteringText,
             drainComplete: result.drainComplete,
             billingContext,
+            completedAtMs: result.endedAtMs,
           });
         });
       }

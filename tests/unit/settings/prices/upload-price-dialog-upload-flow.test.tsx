@@ -20,6 +20,7 @@ const sonnerMocks = vi.hoisted(() => ({
   toast: {
     success: vi.fn(),
     error: vi.fn(),
+    warning: vi.fn(),
   },
 }));
 vi.mock("sonner", () => sonnerMocks);
@@ -408,6 +409,86 @@ describe("UploadPriceDialog: 上传流程", () => {
     expect(navigationMocks.__push).toHaveBeenCalledWith("/dashboard");
 
     globalThis.fetch = originalFetch;
+    unmount();
+  });
+
+  async function uploadWithResult(result: PriceUpdateResult) {
+    modelPricesActionMocks.uploadPriceTable.mockResolvedValueOnce({ ok: true, data: result });
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={loadMessages()}>
+        <UploadPriceDialog defaultOpen />
+      </NextIntlClientProvider>
+    );
+    const input = document.getElementById("price-file-input") as HTMLInputElement;
+    setFileInput(input, new File(["{}"], "prices.json", { type: "application/json" }));
+    await act(async () => {
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      await flushPromises();
+      await flushPromises();
+    });
+    return view;
+  }
+
+  test("全部条目失败时提示失败而不是成功，并展示本地化失败原因", async () => {
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+    const { unmount } = await uploadWithResult({
+      added: [],
+      updated: [],
+      unchanged: [],
+      failed: ["bad-a", "bad-b", "bad-c", "bad-d"],
+      total: 4,
+      failedReasons: {
+        "bad-a": "INVALID_DYNAMIC_PRICING: time_based_pricing[0].no_base_price",
+        "bad-b": "INVALID_DYNAMIC_PRICING: long_context_pricing_tiers[1].duplicate_threshold",
+        "bad-c": "INVALID_DYNAMIC_PRICING: pricing.google-vertex.time_based_pricing[0].start",
+        "bad-d":
+          "INVALID_DYNAMIC_PRICING: pricing.openrouter.long_context_pricing_tiers[0].provider_scope_unsupported",
+      },
+    });
+
+    expect(sonnerMocks.toast.success).not.toHaveBeenCalled();
+    expect(sonnerMocks.toast.error).toHaveBeenCalledWith(
+      "Update failed: none of the 4 models were saved"
+    );
+    const reasons = document.querySelector('[data-testid="price-upload-failed-reasons"]');
+    expect(reasons?.textContent).toContain(
+      "bad-a: Window 1: time-of-day windows need a base price; set the model's base price first."
+    );
+    expect(reasons?.textContent).toContain("bad-b: Tier 2: another tier has the same threshold.");
+    expect(reasons?.textContent).toContain(
+      "bad-c: Provider google-vertex: Window 1: the start must be HH:MM (24h)."
+    );
+    expect(reasons?.textContent).toContain(
+      "bad-d: Provider openrouter: Tier 1: tier and time-window rules are only supported at the top level, not inside a provider entry."
+    );
+    expect(reasons?.textContent).not.toContain("INVALID_DYNAMIC_PRICING");
+    expect(
+      dispatchSpy.mock.calls.some(([event]) => (event as Event).type === "price-data-updated")
+    ).toBe(false);
+    dispatchSpy.mockRestore();
+    unmount();
+  });
+
+  test("部分失败时给出警告而不是成功提示", async () => {
+    const { unmount } = await uploadWithResult({
+      added: ["good"],
+      updated: [],
+      unchanged: [],
+      failed: ["bad", "worse"],
+      total: 3,
+      failedReasons: { bad: "missing mode", worse: "INVALID_PRICE: input_cost_per_token" },
+    });
+
+    expect(sonnerMocks.toast.success).not.toHaveBeenCalled();
+    expect(sonnerMocks.toast.warning).toHaveBeenCalledWith(
+      "Price table partly updated: 1 models updated, 2 failed"
+    );
+    expect(
+      document.querySelector('[data-testid="price-upload-failed-reasons"]')?.textContent
+    ).toContain("bad: missing mode");
+    expect(
+      document.querySelector('[data-testid="price-upload-failed-reasons"]')?.textContent
+    ).toContain("worse: Price field input_cost_per_token must be a non-negative number.");
     unmount();
   });
 });

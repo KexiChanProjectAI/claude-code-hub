@@ -9,9 +9,20 @@ import {
   applyConvertedCloudPriceTable,
   loadConvertedCloudPriceTable,
 } from "@/lib/price-sync/cloud-price-updater";
-import { convertCptTable } from "@/lib/price-sync/cpt-convert";
+import { CPT_PRICE_TABLE_FORMAT, convertCptTable } from "@/lib/price-sync/cpt-convert";
 import { isCptTableLike, parseCptTableValue } from "@/lib/price-sync/cpt-schema";
-import { isPriceLikeFieldPath } from "@/lib/utils/model-price-fields";
+import {
+  type DynamicPricingValidationError,
+  validateDynamicPricing,
+} from "@/lib/utils/dynamic-pricing";
+import {
+  DYNAMIC_PRICING_FIELDS,
+  findInvalidTopLevelBillingPrice,
+  isPriceLikeFieldPath,
+  stripNullPriceFields,
+} from "@/lib/utils/model-price-fields";
+import { hasValidPriceData } from "@/lib/utils/price-data";
+import { overlayProviderPricingNode } from "@/lib/utils/pricing-resolution";
 import {
   createModelPrice,
   deleteModelPriceByName,
@@ -40,38 +51,107 @@ import type { ActionResult } from "./types";
  * 检查价格数据是否相同
  */
 function isPriceDataEqual(data1: ModelPriceData, data2: ModelPriceData): boolean {
-  const stableStringify = (value: unknown): string => {
-    const seen = new WeakSet<object>();
+  return stableStringify(data1) === stableStringify(data2);
+}
 
-    const canonicalize = (node: unknown): unknown => {
-      if (node === null || node === undefined) return node;
-      if (typeof node !== "object") return node;
+/** 键排序后的 JSON，用于深比较（忽略原型污染键） */
+function stableStringify(value: unknown): string {
+  const seen = new WeakSet<object>();
 
-      if (seen.has(node as object)) {
-        return null;
+  const canonicalize = (node: unknown): unknown => {
+    if (node === null || node === undefined) return node;
+    if (typeof node !== "object") return node;
+
+    if (seen.has(node as object)) {
+      return null;
+    }
+    seen.add(node as object);
+
+    if (Array.isArray(node)) {
+      return node.map(canonicalize);
+    }
+
+    const obj = node as Record<string, unknown>;
+    const result: Record<string, unknown> = Object.create(null);
+    for (const key of Object.keys(obj).sort()) {
+      // 防御：避免 __proto__/constructor/prototype 触发原型链污染
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        continue;
       }
-      seen.add(node as object);
-
-      if (Array.isArray(node)) {
-        return node.map(canonicalize);
-      }
-
-      const obj = node as Record<string, unknown>;
-      const result: Record<string, unknown> = Object.create(null);
-      for (const key of Object.keys(obj).sort()) {
-        // 防御：避免 __proto__/constructor/prototype 触发原型链污染
-        if (key === "__proto__" || key === "constructor" || key === "prototype") {
-          continue;
-        }
-        result[key] = canonicalize(obj[key]);
-      }
-      return result;
-    };
-
-    return JSON.stringify(canonicalize(value));
+      result[key] = canonicalize(obj[key]);
+    }
+    return result;
   };
 
-  return stableStringify(data1) === stableStringify(data2);
+  return JSON.stringify(canonicalize(value));
+}
+
+// 计费器在未越过任何阈值时使用的普通顶层价格（与 dynamic-pricing 的 no_base_price 口径一致）
+const ORDINARY_TOP_LEVEL_PRICE_KEYS = [
+  "input_cost_per_token",
+  "output_cost_per_token",
+  "input_cost_per_request",
+  "cache_creation_input_token_cost",
+  "cache_creation_input_token_cost_above_1hr",
+  "cache_read_input_token_cost",
+  "input_cost_per_token_priority",
+  "output_cost_per_token_priority",
+  "cache_read_input_token_cost_priority",
+  "output_cost_per_image_token",
+  "input_cost_per_image_token",
+] as const;
+
+function hasOrdinaryTopLevelPrice(priceData: Record<string, unknown>): boolean {
+  return ORDINARY_TOP_LEVEL_PRICE_KEYS.some((key) => {
+    const value = priceData[key];
+    return typeof value === "number" && Number.isFinite(value) && value >= 0;
+  });
+}
+
+/**
+ * 手动价格在运行时不应用 provider 节点。导入时节点里的动态规则（阶梯、分时）只在冗余时
+ * 静默去掉：记录顶层有普通价格，且节点规则与顶层完全相同，或记录来自 CPT 转换（顶层镜像
+ * 默认 provider）。其他情况原样保留，由 validateDynamicPricing 以 provider_scope_unsupported
+ * 拒绝，避免“价格都在节点里、顶层没有可计费价格”的记录导入后按 0 计费。
+ */
+function stripProviderNodeDynamicPricing(
+  priceData: ModelPriceData,
+  trustCptProviderNodes: boolean
+): ModelPriceData {
+  const pricing = priceData.pricing;
+  if (!pricing || typeof pricing !== "object" || Array.isArray(pricing)) return priceData;
+  const record = priceData as Record<string, unknown>;
+  // 只有本次刚由 convertCptTable 转换出的记录才可信（顶层镜像默认 provider）；
+  // 上传的导出记录即使带 cpt-v1 标记也可能被手工改过节点，必须深比较
+  const fromCpt = trustCptProviderNodes && priceData.price_table_format === CPT_PRICE_TABLE_FORMAT;
+  // 可信 CPT 记录只要顶层有任何可计费价格（含仅图片 / 搜索价）即可去掉节点规则
+  const topLevelBillable = fromCpt
+    ? hasValidPriceData({ ...priceData, pricing: undefined })
+    : hasOrdinaryTopLevelPrice(record);
+  if (!topLevelBillable) return priceData;
+  let changed = false;
+  const nextPricing: Record<string, Record<string, unknown>> = {};
+  for (const [providerKey, node] of Object.entries(pricing)) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) {
+      nextPricing[providerKey] = node;
+      continue;
+    }
+    const dynamicFields = [...DYNAMIC_PRICING_FIELDS].filter((field) => field in node);
+    const redundant =
+      fromCpt ||
+      dynamicFields.every(
+        (field) => stableStringify(node[field]) === stableStringify(record[field])
+      );
+    if (dynamicFields.length === 0 || !redundant) {
+      nextPricing[providerKey] = node;
+      continue;
+    }
+    const stripped = { ...node };
+    for (const field of DYNAMIC_PRICING_FIELDS) delete stripped[field];
+    nextPricing[providerKey] = stripped;
+    changed = true;
+  }
+  return changed ? { ...priceData, pricing: nextPricing } : priceData;
 }
 
 function buildManualPriceDataFromProviderPricing(
@@ -90,13 +170,14 @@ function buildManualPriceDataFromProviderPricing(
   }
 
   return {
-    ...basePriceData,
-    ...pricingNode,
+    ...overlayProviderPricingNode(basePriceData, pricingNode),
     pricing: undefined,
     litellm_provider: pricingProviderKey,
     selected_pricing_provider: pricingProviderKey,
     selected_pricing_source_model: modelName,
     selected_pricing_resolution: "manual_pin",
+    // 固化后是手动价格，不再是镜像默认 provider 的 CPT 记录
+    price_table_format: undefined,
   };
 }
 
@@ -108,11 +189,15 @@ function buildManualPriceDataFromProviderPricing(
  * @param source - 写入记录的来源。云端/自动同步为 'cloud'（默认）；
  *   用户在本地显式上传的价格表为 'manual'，使其遵循“本地优先”原则、
  *   不被后续云端自动同步覆盖。
+ * @param options.trustCptProviderNodes - 记录是本次刚由 convertCptTable 转换出来的（云端同步、
+ *   上传 CPT v1 表）。此时 provider 节点里的动态规则视为与顶层冗余，导入手动价格时静默去掉；
+ *   否则（上传导出的 JSON 记录）只有与顶层完全相同时才去掉，不同则拒绝。
  */
 export async function processPriceTableInternal(
   jsonContent: string,
   overwriteManual?: string[],
-  source: ModelPriceSource = "cloud"
+  source: ModelPriceSource = "cloud",
+  options: { trustCptProviderNodes?: boolean } = {}
 ): Promise<ActionResult<PriceUpdateResult>> {
   try {
     // 解析JSON内容
@@ -164,7 +249,8 @@ export async function processPriceTableInternal(
     };
 
     // 处理每个模型的价格
-    for (const [rawModelName, priceData] of entries) {
+    for (const [rawModelName, rawPriceData] of entries) {
+      let priceData = rawPriceData;
       // 与 manual 记录入库时（upsertModelPrice 使用 trim 后的名称）保持一致地归一化，
       // 避免云端表里带空白的同名键绕过本地手动模型的保护检查。
       const modelName = typeof rawModelName === "string" ? rawModelName.trim() : rawModelName;
@@ -181,6 +267,43 @@ export async function processPriceTableInternal(
           logger.warn(`模型 ${modelName} 缺少必需的 mode 字段，跳过处理`);
           result.failed.push(modelName);
           continue;
+        }
+
+        // 用户上传的价格表与手动保存走同一套动态定价校验，非法配置不入库
+        if (source === "manual") {
+          // 手动价格在运行时不应用 provider 节点；导入的 CPT 表/导出的云端记录在节点里带有
+          // 冗余的动态规则（阶梯、分时），这里静默去掉，再校验（非冗余的节点规则会被拒绝）
+          // null 价格表示“未配置”：去掉，与编辑器预填/手动保存口径一致
+          priceData = stripNullPriceFields(priceData);
+          priceData = stripProviderNodeDynamicPricing(
+            priceData,
+            options.trustCptProviderNodes === true
+          );
+          // 手动价格不再是镜像默认 provider 的云端记录，去掉 CPT 来源标记
+          if (priceData.price_table_format !== undefined) {
+            const { price_table_format: _marker, ...withoutMarker } = priceData;
+            priceData = withoutMarker as ModelPriceData;
+          }
+          // 普通价格与手动保存同样要求有限非负数；非法时不写库，保留数据库原记录
+          const invalidPriceField = findInvalidTopLevelBillingPrice(
+            priceData as Record<string, unknown>
+          );
+          if (invalidPriceField) {
+            logger.warn(`模型 ${modelName} 的价格字段 ${invalidPriceField} 必须是非负数`);
+            result.failed.push(modelName);
+            result.failedReasons ??= {};
+            result.failedReasons[modelName] = `INVALID_PRICE: ${invalidPriceField}`;
+            continue;
+          }
+          const dynamicPricingError = validateDynamicPricing(priceData as Record<string, unknown>);
+          if (dynamicPricingError) {
+            const location = formatDynamicPricingErrorLocation(dynamicPricingError);
+            logger.warn(`模型 ${modelName} 的动态定价配置无效: ${location}`);
+            result.failed.push(modelName);
+            result.failedReasons ??= {};
+            result.failedReasons[modelName] = `INVALID_DYNAMIC_PRICING: ${location}`;
+            continue;
+          }
         }
 
         // 本地优先：仅当本次写入来自云端/自动同步（source 非 'manual'）时，
@@ -258,6 +381,8 @@ export async function uploadPriceTable(
 
   // 先尝试 JSON（CPT v1 云端表或内部格式）；失败则按 TOML 解析（旧版价格表文件直接上传）
   let jsonContent = content;
+  let convertedFromCpt = false;
+  let conversionFailures: Record<string, string> = {};
   try {
     const parsedJson = JSON.parse(content) as unknown;
     if (isCptTableLike(parsedJson)) {
@@ -272,7 +397,10 @@ export async function uploadPriceTable(
         });
         return { ok: false, error: cptResult.error };
       }
-      jsonContent = JSON.stringify(convertCptTable(cptResult.data).models);
+      const converted = convertCptTable(cptResult.data);
+      jsonContent = JSON.stringify(converted.models);
+      conversionFailures = converted.failures;
+      convertedFromCpt = true;
     }
   } catch {
     const parseResult = parseCloudPriceTableToml(content);
@@ -291,7 +419,21 @@ export async function uploadPriceTable(
 
   // 用户显式上传的价格表视为“本地优先”的权威来源，标记为 manual，
   // 使其不会被后续云端自动同步静默覆盖。
-  const result = await processPriceTableInternal(jsonContent, overwriteManual, "manual");
+  const result = await processPriceTableInternal(jsonContent, overwriteManual, "manual", {
+    trustCptProviderNodes: convertedFromCpt,
+  });
+
+  // CPT 表里数据畸形、未能转换的模型不写入，计入失败（保留原记录），界面不会显示为全部成功
+  if (result.ok && result.data) {
+    for (const [name, reason] of Object.entries(conversionFailures)) {
+      if (!result.data.failed.includes(name)) {
+        result.data.failed.push(name);
+        result.data.total += 1;
+      }
+      result.data.failedReasons ??= {};
+      result.data.failedReasons[name] = `CPT_CONVERSION_FAILED: ${reason}`;
+    }
+  }
 
   if (result.ok) {
     emitActionAudit({
@@ -602,7 +744,7 @@ export async function syncLiteLLMPrices(
 export interface SingleModelPriceInput {
   modelName: string;
   displayName?: string;
-  mode: "chat" | "image_generation" | "completion";
+  mode: "chat" | "image_generation" | "completion" | "responses";
   litellmProvider?: string;
   supportsPromptCaching?: boolean;
   inputCostPerToken?: number;
@@ -619,13 +761,34 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function sanitizeExtraPriceData(value: unknown, path = ""): unknown {
+const DYNAMIC_PRICING_FIELD_SET = new Set<string>(DYNAMIC_PRICING_FIELDS);
+
+/**
+ * 清理高级字段：去掉原型污染键，并把价格类字段的数字字符串转为数字。
+ * 动态定价字段（阶梯、分时）只去掉危险键、不做数值转换，交给 validateDynamicPricing 严格校验。
+ * 动态字段可以出现在顶层，也可以出现在 provider 节点（pricing.<providerKey>.<field>）里。
+ *
+ * scope 表示当前对象在价格数据中的位置：
+ * - "price_node"：顶层价格对象或某个 provider 节点，其中的动态字段原样保留
+ * - "pricing_map"：顶层 pricing 映射，其值都是 provider 节点
+ * - "nested"：其他位置
+ */
+type SanitizeScope = "price_node" | "pricing_map" | "nested";
+
+function sanitizeExtraPriceData(
+  value: unknown,
+  path = "",
+  coerce = true,
+  scope: SanitizeScope = "price_node"
+): unknown {
   if (Array.isArray(value)) {
-    return value.map((item, index) => sanitizeExtraPriceData(item, `${path}[${index}]`));
+    return value.map((item, index) =>
+      sanitizeExtraPriceData(item, `${path}[${index}]`, coerce, "nested")
+    );
   }
 
   if (!isPlainObject(value)) {
-    if (path && isPriceLikeFieldPath(path)) {
+    if (coerce && path && isPriceLikeFieldPath(path)) {
       if (typeof value === "string" && value.trim()) {
         const parsed = Number(value);
         if (Number.isFinite(parsed) && parsed >= 0) {
@@ -641,14 +804,50 @@ function sanitizeExtraPriceData(value: unknown, path = ""): unknown {
     return value;
   }
 
+  const childScope = (key: string): SanitizeScope => {
+    if (scope === "pricing_map") return "price_node";
+    if (scope === "price_node" && path === "" && key === "pricing") return "pricing_map";
+    return "nested";
+  };
+
   return Object.fromEntries(
     Object.entries(value)
       .filter(([key]) => key !== "__proto__" && key !== "constructor" && key !== "prototype")
       .map(([key, nestedValue]) => [
         key,
-        sanitizeExtraPriceData(nestedValue, path ? `${path}.${key}` : key),
+        sanitizeExtraPriceData(
+          nestedValue,
+          path ? `${path}.${key}` : key,
+          coerce && !(scope === "price_node" && DYNAMIC_PRICING_FIELD_SET.has(key)),
+          childScope(key)
+        ),
       ])
   );
+}
+
+function formatDynamicPricingErrorLocation(error: DynamicPricingValidationError): string {
+  return error.code === "invalid_entry"
+    ? `${error.field}[${error.index}].${error.reason}`
+    : error.field;
+}
+
+function buildDynamicPricingErrorResult(error: DynamicPricingValidationError): {
+  ok: false;
+  error: string;
+  errorCode: string;
+  errorParams: Record<string, string | number>;
+} {
+  const location = formatDynamicPricingErrorLocation(error);
+  return {
+    ok: false,
+    error: `动态定价配置无效: ${location}`,
+    errorCode: "INVALID_DYNAMIC_PRICING",
+    errorParams: {
+      location,
+      field: error.field,
+      ...(error.code === "invalid_entry" ? { index: error.index, reason: error.reason } : {}),
+    },
+  };
 }
 
 /**
@@ -721,7 +920,13 @@ export async function upsertSingleModelPrice(
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           return { ok: false, error: "高级字段必须是 JSON 对象" };
         }
-        extraPriceData = sanitizeExtraPriceData(parsed) as Record<string, unknown>;
+        // null 价格表示“未配置”，与批量导入同样去掉，不当作非法值
+        extraPriceData = sanitizeExtraPriceData(stripNullPriceFields(parsed)) as Record<
+          string,
+          unknown
+        >;
+        // 保存为手动价格后不再是镜像默认 provider 的 CPT 记录
+        delete extraPriceData.price_table_format;
       } catch (error) {
         return {
           ok: false,
@@ -766,6 +971,23 @@ export async function upsertSingleModelPrice(
         ? { cache_creation_input_token_cost_above_1hr: input.cacheCreationInputTokenCostAbove1hr }
         : {}),
     };
+
+    // 高级字段里的普通价格（如 above_200k）与表单字段一样必须是有限非负数
+    const invalidPriceField = findInvalidTopLevelBillingPrice(priceData as Record<string, unknown>);
+    if (invalidPriceField) {
+      return {
+        ok: false,
+        error: `${invalidPriceField} 必须是非负数`,
+        errorCode: "INVALID_PRICE",
+        errorParams: { field: invalidPriceField },
+      };
+    }
+
+    // 动态定价在完整价格数据上校验（仅倍率的阶梯需要基础价，阈值不能与 long_context_pricing 重复）
+    const dynamicPricingError = validateDynamicPricing(priceData);
+    if (dynamicPricingError) {
+      return buildDynamicPricingErrorResult(dynamicPricingError);
+    }
 
     // 捕获 before 快照
     const beforePrice = await findLatestPriceByModel(input.modelName.trim());

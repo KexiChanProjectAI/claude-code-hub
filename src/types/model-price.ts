@@ -16,6 +16,37 @@ export interface LongContextPricing {
   cache_creation_input_token_cost?: number;
   cache_creation_input_token_cost_above_1hr?: number;
   cache_read_input_token_cost?: number;
+  /** priority 服务等级请求的档位价（可选）；缺省时档位倍率作用在模型的 priority 基础价上 */
+  input_cost_per_token_priority?: number;
+  output_cost_per_token_priority?: number;
+  cache_read_input_token_cost_priority?: number;
+  /** 档位的图片 token 价（可选）；缺省时档位输入 / 输出倍率作用在模型的图片 token 基础价上 */
+  input_cost_per_image_token?: number;
+  output_cost_per_image_token?: number;
+}
+
+/**
+ * 分时定价窗口（例如夜间折扣）。按请求完成时间匹配，命中后对各计费桶乘以倍率。
+ *
+ * - `start` / `end` 为 "HH:MM"，`end` 不含；`start > end` 表示跨零点，`start == end` 表示全天
+ * - `days` 为 ISO 星期（1 = 周一 ... 7 = 周日），指窗口开始那一天；缺省为每天
+ * - `timezone` 为 IANA 时区名，缺省 "UTC"
+ * - `effective_from` / `effective_until` 为可选 ISO 时间，限定窗口的生效区间（until 不含）
+ * - 各分类倍率缺省回退到 `multiplier`，再缺省为 1
+ */
+export interface TimeBasedPricingWindow {
+  label?: string;
+  timezone?: string;
+  start: string;
+  end: string;
+  days?: number[];
+  effective_from?: string;
+  effective_until?: string;
+  multiplier?: number;
+  input_multiplier?: number;
+  output_multiplier?: number;
+  cache_creation_input_multiplier?: number;
+  cache_read_input_multiplier?: number;
 }
 
 export interface ModelPriceData {
@@ -72,6 +103,10 @@ export interface ModelPriceData {
 
   // 长上下文价格（例如 GPT-5.5 超过 272K 后的 premium 费率）
   long_context_pricing?: LongContextPricing;
+  // 多档长上下文价格：输入上下文超过某档阈值时整单按该档计费，取命中的最高档
+  long_context_pricing_tiers?: LongContextPricing[];
+  // 分时定价窗口，按顺序取第一个命中的窗口
+  time_based_pricing?: TimeBasedPricingWindow[];
 
   // 模型能力信息
   display_name?: string;
@@ -88,6 +123,8 @@ export interface ModelPriceData {
   vendor_icon?: string;
   vendor_icon_mono?: boolean;
   official_pricing_provider?: string | null;
+  /** 价格来源格式。"cpt-v1" 表示由 CPT 云端表转换，顶层价格镜像自默认 provider 变体 */
+  price_table_format?: "cpt-v1" | (string & {});
   model_family?: string;
   deprecated?: boolean;
   knowledge_cutoff?: string;
@@ -158,6 +195,7 @@ export interface PriceUpdateResult {
   failed: string[]; // 处理失败的模型
   total: number; // 总数
   skippedConflicts?: string[]; // 因冲突而跳过的手动添加模型
+  failedReasons?: Record<string, string>; // 失败原因（按模型名），目前用于动态定价校验失败
 }
 
 /**

@@ -104,8 +104,20 @@ export async function syncLiteLlmPrices(c: Context): Promise<Response> {
 }
 
 export async function upsertModelPrice(c: Context): Promise<Response> {
+  const params = ModelPriceNameParamSchema.safeParse({ modelName: c.req.param("modelName") });
+  if (!params.success) return fromZodError(params.error, new URL(c.req.url).pathname);
   const body = await parseHonoJsonBody(c, SingleModelPriceSchema);
   if (!body.ok) return body.response;
+  // 路径是资源标识：body.modelName 与路径不一致时拒绝，避免 PUT /a 改写模型 b
+  if (body.data.modelName !== params.data.modelName.trim()) {
+    return createProblemResponse({
+      status: 400,
+      instance: new URL(c.req.url).pathname,
+      errorCode: "model_price.name_mismatch",
+      errorParams: { pathModelName: params.data.modelName, bodyModelName: body.data.modelName },
+      detail: "Body modelName must match the model name in the path.",
+    });
+  }
   const actions = await import("@/actions/model-prices");
   const result = await callAction(
     c,

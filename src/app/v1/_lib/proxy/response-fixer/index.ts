@@ -4,6 +4,7 @@ import { SessionManager } from "@/lib/session-manager";
 import { updateMessageRequestDetails } from "@/repository/message";
 import type { ResponseFixerSpecialSetting } from "@/types/special-settings";
 import type { ResponseFixerConfig } from "@/types/system-config";
+import { markResponseCompletedAt } from "../dynamic-pricing";
 import { normalizeResponseOutput } from "../response-output-normalizer";
 import type { ProxySession } from "../session";
 import { EncodingFixer } from "./encoding-fixer";
@@ -299,6 +300,10 @@ export class ResponseFixer {
     };
 
     const originalBody: Uint8Array = new Uint8Array(await response.arrayBuffer());
+    // arrayBuffer() resolves only after the upstream body was read to EOF (a failed read
+    // rejects), so this is the upstream completion instant. The handler later reads only the
+    // rebuilt in-memory body, which would bill time-of-day windows too late.
+    markResponseCompletedAt(session, Date.now());
     audit.totalBytesProcessed = originalBody.length;
 
     let data: Uint8Array = originalBody;

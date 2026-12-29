@@ -4,6 +4,7 @@ import type { Socket } from "node:net";
 import { Context } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DiscoveryValidityParser } from "@/app/v1/_lib/proxy/discovery-validity";
+import { getBillingCompletedAt } from "@/app/v1/_lib/proxy/dynamic-pricing";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { type MessageContext, ProxySession } from "@/app/v1/_lib/proxy/session";
@@ -22,6 +23,8 @@ import type { User } from "@/types/user";
 
 const state = vi.hoisted(() => {
   return {
+    /** completedAt passed to resolveDynamicPricing for hedge loser billing, in call order. */
+    loserPricingCompletedAt: [] as Array<Date | undefined>,
     addLoserCost: vi.fn(),
     billHedgeLosers: false,
     bodyGovernor: null as MemoryGovernor | null,
@@ -259,6 +262,18 @@ vi.mock("@/lib/async-task-manager", () => ({
     touch: vi.fn(() => true),
   },
 }));
+// Pass-through spy: records the completion instant loser billing matches time-of-day windows by.
+vi.mock("@/app/v1/_lib/proxy/dynamic-pricing", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/app/v1/_lib/proxy/dynamic-pricing")>();
+  return {
+    ...actual,
+    resolveDynamicPricing: (...args: Parameters<typeof actual.resolveDynamicPricing>) => {
+      const options = args[3];
+      if (options?.hedgeLoser) state.loserPricingCompletedAt.push(options.completedAt);
+      return actual.resolveDynamicPricing(...args);
+    },
+  };
+});
 vi.mock("@/repository/message", () => ({
   addMessageRequestHedgeLoserCost: state.addLoserCost,
   updateMessageRequestCostWithBreakdown: state.updateMessageRequestCostWithBreakdown,
@@ -662,6 +677,7 @@ beforeEach(async () => {
   state.stickyProviderId = null;
   state.http2Error = null;
   state.loserBilled = Promise.withResolvers<void>();
+  state.loserPricingCompletedAt = [];
   state.providers.length = 0;
   state.streamGateMode = "off";
   state.tasks.length = 0;
@@ -1422,6 +1438,107 @@ describe("proxy hedge transport/lifecycle integration (persistence and control-p
     } finally {
       client.abort(new Error("fixture cleanup"));
       await Promise.all([loser.close(), winner.close()]);
+    }
+  });
+
+  it("bills a held Discovery loser at the instant its buffered terminal event arrived", async () => {
+    const [loser, winner] = await Promise.all([startUpstream(), startUpstream()]);
+    const client = new AbortController();
+    try {
+      state.discoveryEnabled = true;
+      state.billHedgeLosers = true;
+      const initialProvider = createProvider(1, loser.baseUrl, 0);
+      const winningProvider = createProvider(2, winner.baseUrl, 0);
+      initialProvider.priority = 2;
+      winningProvider.priority = 1;
+      state.providers.push(winningProvider);
+      const session = await createSession(initialProvider, "/v1/messages", client.signal);
+      session.sessionId = "integration-discovery-terminal-held";
+      const agents = watchAgentReleases(2);
+
+      const forwarded = ProxyForwarder.send(session);
+      const [loserResponse] = await Promise.all([loser.response, winner.response]);
+      // The lower-priority loser completes in one chunk: content, usage and message_stop.
+      const loserWrittenAt = Date.now();
+      loserResponse.write(
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"loser"}}\n\n' +
+          'event: message_delta\ndata: {"type":"message_delta","usage":{"input_tokens":7,"output_tokens":2}}\n\n' +
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+      );
+      // Hold it across a "window boundary": everything after this instant is the next window.
+      // Stay well inside the 100ms Discovery SLA so the held loser is not promoted.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const boundaryAt = Date.now();
+
+      await winner.send(
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"winner"}}\n\n' +
+          'event: message_delta\ndata: {"type":"message_delta","usage":{"input_tokens":8,"output_tokens":2}}\n\n' +
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+      );
+      const forwardedResponse = await forwarded;
+      const downstream = await ProxyResponseHandler.dispatch(session, forwardedResponse);
+      await expect(downstream.text()).resolves.toContain("winner");
+      await state.loserBilled.promise;
+      await settleTasks();
+      await agents.released;
+
+      expect(state.addLoserCost).toHaveBeenCalledTimes(1);
+      expect(state.addLoserCost).toHaveBeenCalledWith(
+        MESSAGE.id,
+        expect.anything(),
+        expect.objectContaining({ attemptNumber: 1, providerId: initialProvider.id })
+      );
+      expect(state.loserPricingCompletedAt).toHaveLength(1);
+      const completedAt = state.loserPricingCompletedAt[0]?.getTime() ?? 0;
+      expect(completedAt).toBeGreaterThanOrEqual(loserWrittenAt);
+      expect(completedAt).toBeLessThan(boundaryAt);
+    } finally {
+      client.abort(new Error("fixture cleanup"));
+      await Promise.all([loser.close(), winner.close()]);
+    }
+  });
+
+  it("bills a promoted Discovery winner at the instant its buffered response completed", async () => {
+    const [held, preferred] = await Promise.all([startUpstream(), startUpstream()]);
+    const client = new AbortController();
+    try {
+      state.discoveryEnabled = true;
+      const heldProvider = createProvider(1, held.baseUrl, 0);
+      const preferredProvider = createProvider(2, preferred.baseUrl, 0);
+      heldProvider.priority = 2;
+      preferredProvider.priority = 1;
+      state.providers.push(preferredProvider);
+      const session = await createSession(heldProvider, "/v1/messages", client.signal);
+      session.sessionId = "integration-discovery-promoted-complete";
+
+      const forwarded = ProxyForwarder.send(session);
+      const [heldResponse] = await Promise.all([held.response, preferred.response]);
+      // The lower-priority candidate buffers a complete response, then waits behind the
+      // preferred attempt.
+      const completedWrittenAt = Date.now();
+      heldResponse.write(
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"held"}}\n\n' +
+          'event: message_delta\ndata: {"type":"message_delta","usage":{"input_tokens":7,"output_tokens":2}}\n\n' +
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+      );
+      // Window boundary; stay inside the 100ms Discovery SLA so promotion comes from the failure.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const boundaryAt = Date.now();
+      await preferred.abort();
+
+      const forwardedResponse = await forwarded;
+      // Upstream closes only after promotion; the response itself was complete long before.
+      heldResponse.end();
+      const downstream = await ProxyResponseHandler.dispatch(session, forwardedResponse);
+      await expect(downstream.text()).resolves.toContain("held");
+      await settleTasks();
+
+      const billedAt = getBillingCompletedAt(session).getTime();
+      expect(billedAt).toBeGreaterThanOrEqual(completedWrittenAt);
+      expect(billedAt).toBeLessThan(boundaryAt);
+    } finally {
+      client.abort(new Error("fixture cleanup"));
+      await Promise.all([held.close(), preferred.close()]);
     }
   });
 

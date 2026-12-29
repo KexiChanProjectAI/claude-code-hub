@@ -183,6 +183,291 @@ describe("Model Price Actions", () => {
       );
     });
 
+    it("should accept valid tier and time-window fields from extra JSON", async () => {
+      upsertModelPriceMock.mockResolvedValue(makeMockPrice("deepseek-chat", { mode: "chat" }));
+
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const tiers = [{ threshold_tokens: 128000, input_multiplier: 2 }];
+      const windows = [
+        { timezone: "Asia/Shanghai", start: "00:30", end: "08:30", multiplier: 0.5 },
+      ];
+      const result = await upsertSingleModelPrice({
+        modelName: "deepseek-chat",
+        mode: "chat",
+        inputCostPerToken: 0.00000027,
+        extraFieldsJson: JSON.stringify({
+          long_context_pricing_tiers: tiers,
+          time_based_pricing: windows,
+        }),
+      });
+
+      expect(result.ok).toBe(true);
+      expect(upsertModelPriceMock).toHaveBeenCalledWith(
+        "deepseek-chat",
+        expect.objectContaining({ long_context_pricing_tiers: tiers, time_based_pricing: windows })
+      );
+    });
+
+    it("should reject invalid time-window fields", async () => {
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "deepseek-chat",
+        mode: "chat",
+        extraFieldsJson: JSON.stringify({
+          time_based_pricing: [{ start: "25:00", end: "08:30", multiplier: 0.5 }],
+        }),
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBe("INVALID_DYNAMIC_PRICING");
+      expect(result.errorParams).toEqual({
+        location: "time_based_pricing[0].start",
+        field: "time_based_pricing",
+        index: 0,
+        reason: "start",
+      });
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should validate dynamic pricing before numeric coercion of extra fields", async () => {
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+
+      // 负数倍率不应被通用清理抛成 JSON 解析错误，而是返回动态定价错误码
+      const negative = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        extraFieldsJson: JSON.stringify({
+          time_based_pricing: [{ start: "00:00", end: "08:00", multiplier: -1 }],
+        }),
+      });
+      expect(negative.errorCode).toBe("INVALID_DYNAMIC_PRICING");
+      expect(negative.errorParams).toMatchObject({ reason: "multiplier" });
+
+      // 字符串倍率不做数值转换，校验直接拒绝
+      const stringy = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          long_context_pricing_tiers: [{ threshold_tokens: 1000, input_cost_per_token: "0.5" }],
+        }),
+      });
+      expect(stringy.errorParams).toMatchObject({
+        location: "long_context_pricing_tiers[0].input_cost_per_token",
+      });
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should validate tiers against the assembled price data", async () => {
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+
+      const noBase = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        extraFieldsJson: JSON.stringify({
+          long_context_pricing_tiers: [{ threshold_tokens: 32000, input_multiplier: 2 }],
+        }),
+      });
+      expect(noBase.errorParams).toMatchObject({ reason: "unresolvable" });
+
+      const duplicate = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          long_context_pricing: { threshold_tokens: 128000, input_multiplier: 2 },
+          long_context_pricing_tiers: [{ threshold_tokens: 128000, input_multiplier: 3 }],
+        }),
+      });
+      expect(duplicate.errorParams).toMatchObject({
+        location: "long_context_pricing_tiers[0].duplicate_threshold",
+      });
+
+      const legacy = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          long_context_pricing: { threshold_tokens: -5, input_multiplier: 2 },
+        }),
+      });
+      expect(legacy.errorParams).toMatchObject({
+        location: "long_context_pricing[0].threshold_tokens",
+      });
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should reject provider-scoped dynamic pricing without a generic sanitization error", async () => {
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+
+      const stringy = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          pricing: {
+            "google-vertex": {
+              input_cost_per_token: 0.000001,
+              time_based_pricing: [{ start: "00:00", end: "08:00", multiplier: "0.5" }],
+            },
+          },
+        }),
+      });
+      expect(stringy.ok).toBe(false);
+      expect(stringy.errorCode).toBe("INVALID_DYNAMIC_PRICING");
+      // 手动价格不应用 provider 节点，节点内的动态规则整体拒绝
+      expect(stringy.errorParams).toEqual({
+        location: "pricing.google-vertex.time_based_pricing[0].provider_scope_unsupported",
+        field: "pricing.google-vertex.time_based_pricing",
+        index: 0,
+        reason: "provider_scope_unsupported",
+      });
+
+      // 负数阶梯价不会被通用清理抛成 JSON 解析错误，而是同样返回动态定价错误码
+      const negative = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          pricing: {
+            "google-vertex": {
+              input_cost_per_token: 0.000001,
+              long_context_pricing_tiers: [{ threshold_tokens: 1000, input_cost_per_token: -1 }],
+            },
+          },
+        }),
+      });
+      expect(negative.errorCode).toBe("INVALID_DYNAMIC_PRICING");
+      expect(negative.errorParams).toMatchObject({
+        field: "pricing.google-vertex.long_context_pricing_tiers",
+        reason: "provider_scope_unsupported",
+      });
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should reject even a valid provider-scoped window", async () => {
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          pricing: {
+            "google-vertex": {
+              input_cost_per_token: 0.000002,
+              time_based_pricing: [{ start: "00:00", end: "08:00", multiplier: 0.5 }],
+            },
+          },
+        }),
+      });
+      expect(result.ok).toBe(false);
+      expect(result.errorParams).toMatchObject({
+        field: "pricing.google-vertex.time_based_pricing",
+        reason: "provider_scope_unsupported",
+      });
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should still coerce provider-node base prices", async () => {
+      upsertModelPriceMock.mockResolvedValue(makeMockPrice("m", { mode: "chat" }));
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          pricing: { "google-vertex": { input_cost_per_token: "0.000002" } },
+        }),
+      });
+      expect(result.ok).toBe(true);
+      const saved = upsertModelPriceMock.mock.calls[0][1] as {
+        pricing: Record<string, Record<string, unknown>>;
+      };
+      expect(saved.pricing["google-vertex"].input_cost_per_token).toBe(0.000002);
+    });
+
+    it("should reject a negative ordinary price in extra JSON", async () => {
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({ input_cost_per_token_above_200k_tokens: -0.000001 }),
+      });
+      expect(result.ok).toBe(false);
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should save a prefilled CPT-converted record and drop the CPT marker", async () => {
+      upsertModelPriceMock.mockResolvedValue(makeMockPrice("gpt-x", { mode: "chat" }));
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "gpt-x",
+        mode: "chat",
+        inputCostPerToken: 0.000002,
+        extraFieldsJson: JSON.stringify({
+          price_table_format: "cpt-v1",
+          vendor: "openai",
+          slug: "openai/gpt-x",
+          official_pricing_provider: "openai",
+          providers: ["openai"],
+          pricing: { openai: { input_cost_per_token: 0.000002, official: true } },
+        }),
+      });
+      expect(result.ok).toBe(true);
+      const saved = upsertModelPriceMock.mock.calls[0][1] as Record<string, unknown>;
+      expect(saved).not.toHaveProperty("price_table_format");
+      expect(saved.vendor).toBe("openai");
+    });
+
+    it("should treat null prices in extra JSON as unconfigured, like the bulk import", async () => {
+      upsertModelPriceMock.mockResolvedValue(makeMockPrice("m", { mode: "chat" }));
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        inputCostPerToken: 0.000001,
+        extraFieldsJson: JSON.stringify({
+          input_cost_per_token_above_200k_tokens: null,
+          pricing: { openai: { output_cost_per_token: null, input_cost_per_token: 0.000001 } },
+        }),
+      });
+      expect(result.ok).toBe(true);
+      const saved = upsertModelPriceMock.mock.calls[0][1] as Record<string, unknown>;
+      expect(saved).not.toHaveProperty("input_cost_per_token_above_200k_tokens");
+      expect(saved.pricing).toEqual({ openai: { input_cost_per_token: 0.000001 } });
+    });
+
+    it("should keep base-field coercion for non-dynamic extra fields", async () => {
+      upsertModelPriceMock.mockResolvedValue(makeMockPrice("m", { mode: "chat" }));
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "m",
+        mode: "chat",
+        extraFieldsJson: JSON.stringify({ input_cost_per_token_above_200k_tokens: "0.000002" }),
+      });
+      expect(result.ok).toBe(true);
+      expect(upsertModelPriceMock).toHaveBeenCalledWith(
+        "m",
+        expect.objectContaining({ input_cost_per_token_above_200k_tokens: 0.000002 })
+      );
+    });
+
+    it("should reject a non-array tier field", async () => {
+      const { upsertSingleModelPrice } = await import("@/actions/model-prices");
+      const result = await upsertSingleModelPrice({
+        modelName: "x",
+        mode: "chat",
+        extraFieldsJson: JSON.stringify({ long_context_pricing_tiers: { threshold_tokens: 1 } }),
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.errorParams).toEqual({
+        location: "long_context_pricing_tiers",
+        field: "long_context_pricing_tiers",
+      });
+    });
+
     it("should reject empty model name", async () => {
       const { upsertSingleModelPrice } = await import("@/actions/model-prices");
       const result = await upsertSingleModelPrice({
@@ -648,6 +933,251 @@ describe("Model Price Actions", () => {
       expect(createModelPriceMock).toHaveBeenCalledWith("new-model", expect.any(Object), "manual");
     });
 
+    it("should reject uploaded models with invalid dynamic pricing and report the reason", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+      createModelPriceMock.mockResolvedValue(makeMockPrice("ok-model", { mode: "chat" }, "manual"));
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          "ok-model": { mode: "chat", input_cost_per_token: 0.000001 },
+          "bad-model": {
+            mode: "chat",
+            input_cost_per_token: 0.000001,
+            time_based_pricing: [{ start: "00:00", end: "08:00", timezone: 8, multiplier: 0.5 }],
+          },
+        }),
+        undefined,
+        "manual"
+      );
+
+      expect(result.ok).toBe(true);
+      expect(result.data?.added).toEqual(["ok-model"]);
+      expect(result.data?.failed).toEqual(["bad-model"]);
+      expect(result.data?.failedReasons).toEqual({
+        "bad-model": "INVALID_DYNAMIC_PRICING: time_based_pricing[0].timezone",
+      });
+      expect(createModelPriceMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("should reject non-redundant provider-scoped dynamic pricing and keep the DB record", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([
+        makeMockPrice("paid-model", { mode: "chat", input_cost_per_token: 0.000003 }, "manual"),
+      ]);
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          // 节点规则与顶层不同
+          "node-only-window": {
+            mode: "chat",
+            input_cost_per_token: 0.000001,
+            pricing: {
+              "google-vertex": {
+                input_cost_per_token: 0.000001,
+                time_based_pricing: [{ start: "00:00", end: "08:00", multiplier: 0.5 }],
+              },
+            },
+          },
+          // 旧版导出：顶层没有可计费价格，价格与阶梯都在节点里
+          "paid-model": {
+            mode: "chat",
+            pricing: {
+              openai: {
+                input_cost_per_token: 0.000003,
+                long_context_pricing_tiers: [{ threshold_tokens: 128000, input_multiplier: 2 }],
+              },
+            },
+          },
+        }),
+        undefined,
+        "manual"
+      );
+
+      expect(result.data?.failed.sort()).toEqual(["node-only-window", "paid-model"]);
+      expect(result.data?.failedReasons).toEqual({
+        "node-only-window":
+          "INVALID_DYNAMIC_PRICING: pricing.google-vertex.time_based_pricing[0].provider_scope_unsupported",
+        "paid-model":
+          "INVALID_DYNAMIC_PRICING: pricing.openai.long_context_pricing_tiers[0].provider_scope_unsupported",
+      });
+      expect(createModelPriceMock).not.toHaveBeenCalled();
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should not trust the CPT marker on a manually uploaded exported record", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          exported: {
+            mode: "chat",
+            price_table_format: "cpt-v1",
+            input_cost_per_token: 0.000001,
+            pricing: {
+              deepseek: {
+                input_cost_per_token: 0.000001,
+                // 导出后手工加的节点分时规则，顶层没有
+                time_based_pricing: [{ start: "00:30", end: "08:30", multiplier: 0.5 }],
+              },
+            },
+          },
+        }),
+        undefined,
+        "manual"
+      );
+
+      expect(result.data?.failed).toEqual(["exported"]);
+      expect(result.data?.failedReasons?.exported).toBe(
+        "INVALID_DYNAMIC_PRICING: pricing.deepseek.time_based_pricing[0].provider_scope_unsupported"
+      );
+      expect(createModelPriceMock).not.toHaveBeenCalled();
+    });
+
+    it("should trust provider nodes only for records converted in this run, and drop the marker", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          converted: {
+            mode: "chat",
+            price_table_format: "cpt-v1",
+            input_cost_per_token: 0.000001,
+            pricing: {
+              other: {
+                input_cost_per_token: 0.000002,
+                long_context_pricing_tiers: [{ threshold_tokens: 64000, input_multiplier: 2 }],
+              },
+            },
+          },
+        }),
+        undefined,
+        "manual",
+        { trustCptProviderNodes: true }
+      );
+
+      expect(result.data?.failed).toEqual([]);
+      const saved = createModelPriceMock.mock.calls[0][1] as ModelPriceData;
+      expect(saved.pricing?.other).toEqual({ input_cost_per_token: 0.000002 });
+      expect(saved).not.toHaveProperty("price_table_format");
+    });
+
+    it("should strip trusted CPT node rules when the top level only has image or search prices", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          "image-only": {
+            mode: "image_generation",
+            price_table_format: "cpt-v1",
+            output_cost_per_image: 0.04,
+            pricing: {
+              other: {
+                output_cost_per_image: 0.05,
+                long_context_pricing_tiers: [{ threshold_tokens: 64000, input_multiplier: 2 }],
+              },
+            },
+          },
+        }),
+        undefined,
+        "manual",
+        { trustCptProviderNodes: true }
+      );
+
+      expect(result.data?.failed).toEqual([]);
+      expect(result.data?.added).toEqual(["image-only"]);
+      const saved = createModelPriceMock.mock.calls[0][1] as ModelPriceData;
+      expect(saved.pricing?.other).toEqual({ output_cost_per_image: 0.05 });
+    });
+
+    it("should strip provider-scoped dynamic pricing that mirrors the top level", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+      const tiers = [{ threshold_tokens: 128000, input_multiplier: 2 }];
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          exported: {
+            mode: "chat",
+            input_cost_per_token: 0.000001,
+            long_context_pricing_tiers: tiers,
+            pricing: {
+              alibaba: { input_cost_per_token: 0.000001, long_context_pricing_tiers: tiers },
+            },
+          },
+        }),
+        undefined,
+        "manual"
+      );
+
+      expect(result.data?.failed).toEqual([]);
+      const saved = createModelPriceMock.mock.calls[0][1] as ModelPriceData;
+      expect(saved.long_context_pricing_tiers).toEqual(tiers);
+      expect(saved.pricing?.alibaba).toEqual({ input_cost_per_token: 0.000001 });
+    });
+
+    it("should reject uploaded models with negative ordinary prices and keep the DB record", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([
+        makeMockPrice("neg-model", { mode: "chat", input_cost_per_token: 0.000001 }, "manual"),
+      ]);
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          "neg-model": {
+            mode: "chat",
+            input_cost_per_token: -0.000001,
+            output_cost_per_token: 0.000004,
+            time_based_pricing: [{ start: "00:00", end: "00:00", multiplier: 0.5 }],
+          },
+          "str-model": { mode: "chat", output_cost_per_image: "0.04" },
+          "null-model": {
+            mode: "chat",
+            input_cost_per_token: 0.000001,
+            input_cost_per_image: null,
+          },
+        }),
+        undefined,
+        "manual"
+      );
+
+      expect(result.data?.failed.sort()).toEqual(["neg-model", "str-model"]);
+      expect(result.data?.failedReasons).toEqual({
+        "neg-model": "INVALID_PRICE: input_cost_per_token",
+        "str-model": "INVALID_PRICE: output_cost_per_image",
+      });
+      expect(result.data?.added).toEqual(["null-model"]);
+      // null 价格按“未配置”去掉后入库
+      const nullSaved = createModelPriceMock.mock.calls[0][1] as Record<string, unknown>;
+      expect(nullSaved).not.toHaveProperty("input_cost_per_image");
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+      expect(createModelPriceMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("should not apply manual dynamic pricing validation to cloud sync", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+      createModelPriceMock.mockResolvedValue(makeMockPrice("cloud-model", { mode: "chat" }));
+
+      const { processPriceTableInternal } = await import("@/actions/model-prices");
+      const result = await processPriceTableInternal(
+        JSON.stringify({
+          "cloud-model": { mode: "chat", time_based_pricing: "not-an-array" },
+        })
+      );
+      expect(result.data?.added).toEqual(["cloud-model"]);
+    });
+
     it("should protect a locally-uploaded (manual) model from later auto-sync overwrite", async () => {
       // Regression: a user-created local model must survive an unattended cloud sync.
       const manualPrice = makeMockPrice("my-custom-model", {
@@ -781,6 +1311,188 @@ describe("Model Price Actions", () => {
       );
     });
 
+    it("should import a CPT v1 table with tiers, stripping dynamic rules from provider nodes", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+      createModelPriceMock.mockImplementation(async (name: string, data: ModelPriceData) =>
+        makeMockPrice(name, data, "manual")
+      );
+
+      const variant = (provider: string, official: boolean, threshold: number) => ({
+        provider,
+        official,
+        source: "test",
+        charges: {
+          prompt: { unit: "per_M_tokens", price: "2" },
+          completion: { unit: "per_M_tokens", price: "8" },
+        },
+        tracks: [
+          { label: "standard", factor: "1", triggers: [] },
+          {
+            label: "long",
+            factor: "2",
+            triggers: [{ kind: "input_tokens_above", threshold }],
+          },
+        ],
+      });
+      const model = (name: string, vendor: string, family: string, threshold: number) => ({
+        slug: `${vendor}/${name}`,
+        model_name: name,
+        vendor,
+        display_name: name,
+        family,
+        model_type: "chat",
+        endpoints: { inbound: ["openai-chat"], outbound: ["openai-chat"] },
+        pricing: [variant(vendor, true, threshold), variant("openrouter", false, threshold)],
+      });
+      const table = {
+        schema: "cchp.pricing-table/v1",
+        version: "upload-test",
+        currency: "USD",
+        refreshed_at: "2026-07-01T00:00:00.000Z",
+        providers: {},
+        models: [
+          model("qwen-long", "alibaba", "qwen", 128000),
+          model("gpt-x", "openai", "gpt", 200000),
+        ],
+      };
+
+      const { uploadPriceTable } = await import("@/actions/model-prices");
+      const result = await uploadPriceTable(JSON.stringify(table));
+
+      expect(result.ok).toBe(true);
+      expect(result.data?.failed).toEqual([]);
+      expect(result.data?.added.sort()).toEqual(["gpt-x", "qwen-long"]);
+      for (const [name, data] of createModelPriceMock.mock.calls as Array<
+        [string, ModelPriceData, string]
+      >) {
+        // 顶层保留阶梯价（手动价格在运行时只用顶层）
+        expect(data.long_context_pricing_tiers?.length, name).toBe(1);
+        for (const node of Object.values(data.pricing ?? {})) {
+          expect(node).not.toHaveProperty("long_context_pricing_tiers");
+          expect(node).not.toHaveProperty("long_context_pricing");
+          expect(node).not.toHaveProperty("time_based_pricing");
+          expect(node.input_cost_per_token).toBeCloseTo(0.000002, 12);
+        }
+      }
+    });
+
+    it("should report CPT models that failed conversion as failed, not as success", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+      createModelPriceMock.mockImplementation(async (name: string, data: ModelPriceData) =>
+        makeMockPrice(name, data, "manual")
+      );
+      const variant = {
+        provider: "alibaba",
+        official: true,
+        source: "test",
+        charges: { prompt: { unit: "per_M_tokens", price: "2" } },
+      };
+      const table = {
+        schema: "cchp.pricing-table/v1",
+        version: "upload-partial",
+        currency: "USD",
+        refreshed_at: "2026-07-01T00:00:00.000Z",
+        providers: {},
+        models: [
+          {
+            slug: "a/ok",
+            model_name: "ok",
+            vendor: "alibaba",
+            display_name: "ok",
+            pricing: [variant],
+          },
+          {
+            slug: "a/bad",
+            model_name: "bad",
+            vendor: "alibaba",
+            display_name: "bad",
+            pricing: [{ ...variant, tracks: [{ label: "x", factor: "2", triggers: [null] }] }],
+          },
+        ],
+      };
+
+      const { uploadPriceTable } = await import("@/actions/model-prices");
+      const result = await uploadPriceTable(JSON.stringify(table));
+
+      expect(result.ok).toBe(true);
+      expect(result.data?.added).toEqual(["ok"]);
+      expect(result.data?.failed).toEqual(["bad"]);
+      expect(result.data?.total).toBe(2);
+      expect(result.data?.failedReasons).toEqual({ bad: "CPT_CONVERSION_FAILED: malformed_track" });
+      expect(createModelPriceMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("should fail CPT models with a malformed supported price instead of dropping that charge", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+      createModelPriceMock.mockImplementation(async (name: string, data: ModelPriceData) =>
+        makeMockPrice(name, data, "manual")
+      );
+      const variant = (completion: string) => ({
+        provider: "alibaba",
+        official: true,
+        source: "test",
+        charges: {
+          prompt: { unit: "per_M_tokens", price: "1" },
+          completion: { unit: "per_M_tokens", price: completion },
+        },
+      });
+      const entry = (name: string, completion: string, aliases: string[] = []) => ({
+        slug: `a/${name}`,
+        model_name: name,
+        vendor: "alibaba",
+        display_name: name,
+        aliases,
+        pricing: [variant(completion)],
+      });
+      const table = {
+        schema: "cchp.pricing-table/v1",
+        version: "upload-malformed-value",
+        currency: "USD",
+        refreshed_at: "2026-07-01T00:00:00.000Z",
+        providers: {},
+        models: [entry("good", "4"), entry("bad-out", "four", ["bad-out-alias"])],
+      };
+
+      const { uploadPriceTable } = await import("@/actions/model-prices");
+      const result = await uploadPriceTable(JSON.stringify(table));
+
+      expect(result.ok).toBe(true);
+      expect(result.data?.added).toEqual(["good"]);
+      expect(result.data?.failed.sort()).toEqual(["bad-out", "bad-out-alias"]);
+      expect(result.data?.failedReasons?.["bad-out"]).toBe(
+        "CPT_CONVERSION_FAILED: malformed_value"
+      );
+      expect(result.data?.total).toBe(3);
+      expect(createModelPriceMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("should still reject invalid top-level dynamic rules in a plain JSON upload", async () => {
+      findAllManualPricesMock.mockResolvedValue(new Map());
+      findAllLatestPricesMock.mockResolvedValue([]);
+
+      const { uploadPriceTable } = await import("@/actions/model-prices");
+      const result = await uploadPriceTable(
+        JSON.stringify({
+          exported: {
+            mode: "chat",
+            input_cost_per_token: 0.000001,
+            long_context_pricing_tiers: [{ threshold_tokens: -1, input_multiplier: 2 }],
+            pricing: {
+              vertex: {
+                input_cost_per_token: 0.000001,
+                time_based_pricing: [{ start: "00:00", end: "08:00", multiplier: 0.5 }],
+              },
+            },
+          },
+        })
+      );
+      expect(result.data?.failed).toEqual(["exported"]);
+      expect(result.data?.failedReasons?.exported).toContain("long_context_pricing_tiers[0]");
+    });
+
     it("should reject non-admin users", async () => {
       getSessionMock.mockResolvedValue({ user: { id: 2, role: "user" } });
 
@@ -847,6 +1559,125 @@ describe("Model Price Actions", () => {
           selected_pricing_resolution: "manual_pin",
         })
       );
+    });
+
+    it("should keep a legacy model-wide request fee when pinning a token-only provider", async () => {
+      // 旧版 LiteLLM 记录的顶层按次费用是模型级共享的；运行时解析同样保留（见
+      // tests/unit/lib/utils/pricing-resolution.test.ts 的 "provider merge keeps shared top-level
+      // request fees and long_context_pricing"）
+      findLatestPriceByModelAndSourceMock.mockResolvedValue(
+        makeMockPrice("search-model", {
+          mode: "chat",
+          input_cost_per_token: 0.000001,
+          input_cost_per_request: 0.01,
+          pricing: {
+            openrouter: { input_cost_per_token: 0.0000015, output_cost_per_token: 0.000003 },
+          },
+        })
+      );
+      upsertModelPriceMock.mockResolvedValue(
+        makeMockPrice("search-model", { mode: "chat" }, "manual")
+      );
+
+      const { pinModelPricingProviderAsManual } = await import("@/actions/model-prices");
+      await pinModelPricingProviderAsManual({
+        modelName: "search-model",
+        pricingProviderKey: "openrouter",
+      });
+      const saved = upsertModelPriceMock.mock.calls[0][1] as Record<string, unknown>;
+      expect(saved.input_cost_per_token).toBe(0.0000015);
+      expect(saved.input_cost_per_request).toBe(0.01);
+    });
+
+    it("should drop a CPT record's copied request fee when pinning a token-only provider", async () => {
+      // CPT 记录的顶层按次费用复制自默认 provider；运行时解析同样不沿用（见
+      // tests/unit/lib/utils/pricing-resolution.test.ts 的 "provider merge drops default-provider
+      // fees copied into a CPT-converted record"），固化结果与运行时保持一致
+      findLatestPriceByModelAndSourceMock.mockResolvedValue(
+        makeMockPrice("search-model", {
+          mode: "chat",
+          price_table_format: "cpt-v1",
+          input_cost_per_token: 0.000001,
+          input_cost_per_request: 0.01,
+          pricing: {
+            perplexity: { input_cost_per_token: 0.000001, input_cost_per_request: 0.01 },
+            openrouter: { input_cost_per_token: 0.0000015, output_cost_per_token: 0.000003 },
+          },
+        })
+      );
+      upsertModelPriceMock.mockResolvedValue(
+        makeMockPrice("search-model", { mode: "chat" }, "manual")
+      );
+
+      const { pinModelPricingProviderAsManual } = await import("@/actions/model-prices");
+      const result = await pinModelPricingProviderAsManual({
+        modelName: "search-model",
+        pricingProviderKey: "openrouter",
+      });
+
+      expect(result.ok).toBe(true);
+      const saved = upsertModelPriceMock.mock.calls[0][1] as Record<string, unknown>;
+      expect(saved.input_cost_per_token).toBe(0.0000015);
+      expect(saved.output_cost_per_token).toBe(0.000003);
+      expect(saved).not.toHaveProperty("input_cost_per_request");
+      expect(saved.pricing).toBeUndefined();
+      // 固化后是手动价格，不再是镜像默认 provider 的 CPT 记录
+      expect(saved.price_table_format).toBeUndefined();
+    });
+
+    it("should keep the pinned provider's own request fee", async () => {
+      findLatestPriceByModelAndSourceMock.mockResolvedValue(
+        makeMockPrice("search-model", {
+          mode: "chat",
+          input_cost_per_token: 0.000001,
+          pricing: {
+            perplexity: { input_cost_per_token: 0.000001, input_cost_per_request: 0.01 },
+          },
+        })
+      );
+      upsertModelPriceMock.mockResolvedValue(
+        makeMockPrice("search-model", { mode: "chat" }, "manual")
+      );
+
+      const { pinModelPricingProviderAsManual } = await import("@/actions/model-prices");
+      await pinModelPricingProviderAsManual({
+        modelName: "search-model",
+        pricingProviderKey: "perplexity",
+      });
+      const saved = upsertModelPriceMock.mock.calls[0][1] as Record<string, unknown>;
+      expect(saved.input_cost_per_request).toBe(0.01);
+    });
+
+    it("should not leak the default provider's tiers into the pinned provider", async () => {
+      findLatestPriceByModelAndSourceMock.mockResolvedValue(
+        makeMockPrice("qwen-max", {
+          mode: "chat",
+          input_cost_per_token: 0.000001,
+          output_cost_per_token: 0.000004,
+          input_cost_per_token_above_200k_tokens: 0.000002,
+          long_context_pricing: { threshold_tokens: 200000, input_multiplier: 2 },
+          long_context_pricing_tiers: [{ threshold_tokens: 128000, input_multiplier: 1.5 }],
+          pricing: {
+            openrouter: { input_cost_per_token: 0.0000012, output_cost_per_token: 0.0000048 },
+          },
+        })
+      );
+      upsertModelPriceMock.mockResolvedValue(makeMockPrice("qwen-max", { mode: "chat" }, "manual"));
+
+      const { pinModelPricingProviderAsManual } = await import("@/actions/model-prices");
+      const result = await pinModelPricingProviderAsManual({
+        modelName: "qwen-max",
+        pricingProviderKey: "openrouter",
+      });
+
+      expect(result.ok).toBe(true);
+      const saved = upsertModelPriceMock.mock.calls[0][1] as Record<string, unknown>;
+      expect(saved.input_cost_per_token).toBe(0.0000012);
+      expect(saved.mode).toBe("chat");
+      // 与运行时解析一致：模型级 long_context_pricing 共享，provider 级阶梯与 above_200k 不残留
+      expect(saved.long_context_pricing).toEqual({ threshold_tokens: 200000, input_multiplier: 2 });
+      expect(saved).not.toHaveProperty("long_context_pricing_tiers");
+      expect(saved).not.toHaveProperty("input_cost_per_token_above_200k_tokens");
     });
   });
 });

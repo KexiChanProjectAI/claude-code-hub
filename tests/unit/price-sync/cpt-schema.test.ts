@@ -115,3 +115,129 @@ describe("isCptTableLike", () => {
     expect(isCptTableLike([])).toBe(false);
   });
 });
+
+describe("parseCptTableValue nested validation", () => {
+  it("drops malformed variants, charges, tracks and triggers without failing the table", () => {
+    const table = validTable({
+      models: [
+        {
+          slug: "a/m",
+          model_name: "m",
+          vendor: "a",
+          display_name: "M",
+          pricing: [
+            null,
+            { provider: "" },
+            {
+              provider: "a",
+              official: true,
+              source: "test",
+              charges: {
+                prompt: { unit: "per_M_tokens", price: "3" },
+                completion: null,
+                cache_read: { unit: "per_M_tokens", price: 1 },
+              },
+              tracks: [
+                null,
+                { label: "no triggers", factor: "2" },
+                { label: "null trigger", factor: "2", triggers: [null] },
+                { label: "bad factors", factor: "2", triggers: [], charge_factors: { prompt: 2 } },
+                {
+                  label: "ok",
+                  factor: "2",
+                  triggers: [{ kind: "input_tokens_above", threshold: 64000 }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const result = parseCptTableValue(table);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const pricing = result.data.models[0].pricing;
+    expect(pricing).toHaveLength(1);
+    expect(Object.keys(pricing[0].charges)).toEqual(["prompt"]);
+    expect(pricing[0].tracks?.map((track) => track.label)).toEqual(["ok"]);
+    // 丢弃了畸形数据的模型要报告给调用方
+    expect(result.data.issues).toEqual({ m: "malformed_variant" });
+  });
+
+  it("keeps normalized aliases of structurally malformed entries", () => {
+    const result = parseCptTableValue(
+      validTable({
+        models: [
+          ...validTable().models,
+          {
+            model_name: "gone",
+            vendor: "a",
+            pricing: [],
+            aliases: [" g1 ", "g1", "gone", "__proto__", 7, "g2"],
+          },
+        ],
+      })
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.issues).toEqual({ gone: "malformed_model" });
+    expect(result.data.issueAliases).toEqual({ gone: ["g1", "g2"] });
+  });
+
+  it("treats null optional fields as omitted instead of malformed", () => {
+    const result = parseCptTableValue(
+      validTable({
+        models: [
+          {
+            slug: "a/n",
+            model_name: "nulls",
+            vendor: "a",
+            display_name: "N",
+            pricing: [
+              {
+                provider: "a",
+                official: true,
+                source: "t",
+                charges: { prompt: { unit: "per_M_tokens", price: "1", currency: null } },
+                tracks: [{ label: "t", factor: "2", triggers: [], charge_factors: null }],
+              },
+            ],
+          },
+        ],
+      })
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.issues).toBeUndefined();
+    const variant = result.data.models[0].pricing[0];
+    expect(variant.charges.prompt).toEqual({ unit: "per_M_tokens", price: "1" });
+    expect(variant.tracks?.[0]).toEqual({ label: "t", factor: "2", triggers: [] });
+  });
+
+  it("reports named models with an incomplete structure and clean tables have no issues", () => {
+    const result = parseCptTableValue(
+      validTable({
+        models: [
+          ...validTable().models,
+          { slug: "a/b", model_name: " broken ", vendor: "a", display_name: "B", pricing: "x" },
+          {
+            slug: "a/c",
+            model_name: "charge-issue",
+            vendor: "a",
+            display_name: "C",
+            pricing: [{ provider: "a", official: true, source: "t", charges: "bad" }],
+          },
+        ],
+      })
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.issues).toEqual({
+      broken: "malformed_model",
+      "charge-issue": "malformed_charge",
+    });
+    expect(result.data.issueAliases).toBeUndefined();
+    const clean = parseCptTableValue(validTable());
+    expect(clean.ok && clean.data.issues).toBeUndefined();
+  });
+});

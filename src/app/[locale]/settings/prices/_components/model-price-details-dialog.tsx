@@ -14,10 +14,23 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import {
+  formatTokenCount,
+  getTierRawMultiplier,
+  TIER_IMAGE_FIELDS,
+  TIER_PRICE_FIELDS,
+  TIER_PRIORITY_FIELDS,
+  type TierPriceField,
+  tierRowsFromPriceData,
+  WINDOW_MULTIPLIER_FIELDS,
+  type WindowMultiplierField,
+  windowRowsFromPriceData,
+} from "@/lib/utils/dynamic-pricing-form";
+import {
   collectModelPriceFieldEntries,
+  hasDynamicPricingFields,
   type ModelPriceFieldEntry,
 } from "@/lib/utils/model-price-fields";
-import type { ModelPrice } from "@/types/model-price";
+import type { ModelPrice, ModelPriceData } from "@/types/model-price";
 
 interface ModelPriceDetailsDialogProps {
   price: ModelPrice;
@@ -98,6 +111,141 @@ function kindLabel(
   }
 }
 
+type DynamicTranslator = ReturnType<typeof useTranslations<"settings.prices.dynamicPricing">>;
+
+const TIER_PRICE_LABEL_KEY: Record<TierPriceField, string> = {
+  input: "tiers.priceInput",
+  output: "tiers.priceOutput",
+  cacheRead: "tiers.priceCacheRead",
+  cacheWrite5m: "tiers.priceCacheWrite5m",
+  cacheWrite1h: "tiers.priceCacheWrite1h",
+};
+
+const WINDOW_MULTIPLIER_LABEL_KEY: Record<WindowMultiplierField, string> = {
+  input: "windows.multiplierInput",
+  output: "windows.multiplierOutput",
+  cacheCreation: "windows.multiplierCacheCreation",
+  cacheRead: "windows.multiplierCacheRead",
+};
+
+function formatDays(days: number[], t: DynamicTranslator): string {
+  const sorted = [...new Set(days)]
+    .filter((day) => Number.isInteger(day) && day >= 1 && day <= 7)
+    .sort((a, b) => a - b);
+  if (sorted.length === 7) return t("windows.presetAll");
+  if (sorted.join() === "1,2,3,4,5") return t("windows.presetWeekdays");
+  if (sorted.join() === "6,7") return t("windows.presetWeekends");
+  return sorted.map((day) => t(`windows.dayShort.${day}`)).join(" ");
+}
+
+function DynamicPricingSummary({ priceData }: { priceData: ModelPriceData }) {
+  const t = useTranslations("settings.prices.dynamicPricing");
+  const tiers = useMemo(() => tierRowsFromPriceData(priceData), [priceData]);
+  const windows = useMemo(() => windowRowsFromPriceData(priceData), [priceData]);
+
+  if (tiers.length === 0 && windows.length === 0) {
+    return null;
+  }
+
+  return (
+    <section className="space-y-3">
+      <div className="text-sm font-medium">{t("details.title")}</div>
+      {tiers.map((tier) => {
+        const parts = TIER_PRICE_FIELDS.flatMap((field) => {
+          const label = t(TIER_PRICE_LABEL_KEY[field]);
+          // 显式单价与倍率可以同时存在：倍率仍决定 priority、图片 token 与派生缓存价，两者都显示
+          const multiplier = getTierRawMultiplier(tier, field);
+          return [
+            ...(tier.prices[field] ? [`${label} $${tier.prices[field]}/M`] : []),
+            ...(multiplier !== null ? [`${label} x${multiplier}`] : []),
+          ];
+        });
+        const imageParts = TIER_IMAGE_FIELDS.flatMap((field) =>
+          tier.imagePrices[field]
+            ? [
+                `${t(field === "input" ? "tiers.imageInput" : "tiers.imageOutput")} $${tier.imagePrices[field]}/M`,
+              ]
+            : []
+        );
+        const priorityParts = TIER_PRIORITY_FIELDS.flatMap((field) =>
+          tier.priorityPrices[field]
+            ? [
+                `${t("tiers.priorityLabel", { label: t(TIER_PRICE_LABEL_KEY[field]) })} $${tier.priorityPrices[field]}/M`,
+              ]
+            : []
+        );
+        return (
+          <div key={tier.id} className="rounded-md border border-white/10 bg-white/[0.02] p-3">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              {t("tiers.thresholdHint", {
+                value: formatTokenCount(tier.thresholdTokens) ?? tier.thresholdTokens,
+              })}
+              <Badge variant="outline">
+                {tier.scope === "session" ? t("tiers.scopeSession") : t("tiers.scopeRequest")}
+              </Badge>
+            </div>
+            <div className="mt-1 text-xs text-muted-foreground">{parts.join(" / ")}</div>
+            {imageParts.length > 0 ? (
+              <div className="mt-1 text-xs text-muted-foreground">{imageParts.join(" / ")}</div>
+            ) : null}
+            {priorityParts.length > 0 ? (
+              <div className="mt-1 text-xs text-muted-foreground">{priorityParts.join(" / ")}</div>
+            ) : null}
+          </div>
+        );
+      })}
+      {windows.map((window, index) => {
+        const overrides = WINDOW_MULTIPLIER_FIELDS.flatMap((field) =>
+          window.multipliers[field]
+            ? [`${t(WINDOW_MULTIPLIER_LABEL_KEY[field])} x${window.multipliers[field]}`]
+            : []
+        );
+        return (
+          <div key={window.id} className="rounded-md border border-white/10 bg-white/[0.02] p-3">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <Badge variant="outline">{t("windows.order", { index: index + 1 })}</Badge>
+              {window.label || t("windows.title")}
+            </div>
+            <div className="mt-1 font-mono text-xs text-muted-foreground">
+              {window.start}-{window.end} {window.timezone} / {formatDays(window.days, t)}
+              {window.multiplier ? ` / x${window.multiplier}` : ""}
+            </div>
+            {overrides.length > 0 ? (
+              <div className="mt-1 text-xs text-muted-foreground">{overrides.join(" / ")}</div>
+            ) : null}
+            {window.effectiveFrom || window.effectiveUntil ? (
+              <div className="mt-1 font-mono text-xs text-muted-foreground">
+                {t("details.effectiveRange", {
+                  from: window.effectiveFrom || t("details.effectiveOpen"),
+                  until: window.effectiveUntil || t("details.effectiveOpen"),
+                })}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+function ProviderDynamicPricing({ node, notApplied }: { node: unknown; notApplied: boolean }) {
+  const t = useTranslations("settings.prices.dynamicPricing");
+  if (!hasDynamicPricingFields(node)) return null;
+  return (
+    <div className="mt-3 space-y-2">
+      {notApplied ? (
+        <p
+          data-testid="provider-dynamic-pricing-not-applied"
+          className="text-xs text-amber-600 dark:text-amber-400"
+        >
+          {t("details.providerRulesNotApplied")}
+        </p>
+      ) : null}
+      <DynamicPricingSummary priceData={node as ModelPriceData} />
+    </div>
+  );
+}
+
 function FieldRow({
   entry,
   t,
@@ -133,6 +281,14 @@ export function ModelPriceDetailsDialog({ price, trigger }: ModelPriceDetailsDia
       const core: ModelPriceFieldEntry[] = [];
       const extraBillable: ModelPriceFieldEntry[] = [];
       const extraMetadata: ModelPriceFieldEntry[] = [];
+
+      // 只有阶梯 / 分时字段的供应商节点也要展示
+      const pricingNodes = price.priceData.pricing;
+      if (pricingNodes && typeof pricingNodes === "object" && !Array.isArray(pricingNodes)) {
+        for (const [providerKey, node] of Object.entries(pricingNodes)) {
+          if (hasDynamicPricingFields(node)) groups.set(providerKey, []);
+        }
+      }
 
       for (const entry of entries) {
         if (entry.source === "provider_pricing") {
@@ -191,6 +347,8 @@ export function ModelPriceDetailsDialog({ price, trigger }: ModelPriceDetailsDia
             </div>
           </section>
 
+          <DynamicPricingSummary priceData={price.priceData} />
+
           {additionalBillableEntries.length > 0 ? (
             <details className="rounded-md border border-white/10 bg-white/[0.02] p-3">
               <summary className="cursor-pointer text-sm font-medium">
@@ -226,11 +384,18 @@ export function ModelPriceDetailsDialog({ price, trigger }: ModelPriceDetailsDia
                   className="rounded-md border border-white/10 bg-white/[0.02] p-3"
                 >
                   <summary className="cursor-pointer text-sm font-medium">{providerKey}</summary>
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">
-                    {groupEntries.map((entry) => (
-                      <FieldRow key={entry.path} entry={entry} t={t} />
-                    ))}
-                  </div>
+                  {groupEntries.length > 0 ? (
+                    <div className="mt-3 grid gap-3 md:grid-cols-2">
+                      {groupEntries.map((entry) => (
+                        <FieldRow key={entry.path} entry={entry} t={t} />
+                      ))}
+                    </div>
+                  ) : null}
+                  <ProviderDynamicPricing
+                    node={price.priceData.pricing?.[providerKey]}
+                    // 手动价格的定价解析从不应用供应商节点，节点内的阶梯 / 分时规则不会生效
+                    notApplied={price.source === "manual"}
+                  />
                 </details>
               ))}
             </section>

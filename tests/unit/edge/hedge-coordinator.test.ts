@@ -420,6 +420,9 @@ describe("edge hedge coordinator", () => {
     await handleHedgeThreshold(rt, first);
     const second = findHedgeParticipant(rt.state, "42:h2:1");
     if (!second) throw new Error("missing participant");
+    // Original provider resolved a 1h cache TTL; the alternative winner resolved 5m.
+    rt.session.setCacheTtlResolved("1h");
+    participantSession(rt, second).setCacheTtlResolved("5m");
 
     const { runLoserBilling } = commitHedgeWinner(
       rt,
@@ -473,9 +476,11 @@ describe("edge hedge coordinator", () => {
         attemptNumber: 1,
         upstreamStatusCode: 200,
         drainComplete: true,
-        billingContext: expect.objectContaining({ originalModel: "m" }),
+        billingContext: expect.objectContaining({ originalModel: "m", cacheTtlResolved: "1h" }),
       })
     );
+    // The shared session now carries the winner's TTL; the loser keeps its own snapshot.
+    expect(rt.session.getCacheTtlResolved()).toBe("5m");
     expect(rt.session.toEdgeSnapshot().routingTraceSummaryDraft).toMatchObject({
       outcome: "success",
       winnerProviderId: 2,

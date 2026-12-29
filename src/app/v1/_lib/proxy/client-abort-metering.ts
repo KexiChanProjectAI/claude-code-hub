@@ -128,7 +128,11 @@ function compactUsage(value: unknown): Record<string, unknown> | null {
     if (Object.keys(cacheCreation).length > 0) compact.cache_creation = cacheCreation;
   }
 
-  for (const field of ["candidatesTokensDetails", "promptTokensDetails"] as const) {
+  for (const field of [
+    "candidatesTokensDetails",
+    "promptTokensDetails",
+    "cacheTokensDetails",
+  ] as const) {
     const details = compactTokenDetails(value[field]);
     if (details) compact[field] = details;
   }
@@ -515,6 +519,11 @@ export function createClientAbortMeteringObserver(
   const evidence = new Map<EvidenceSlot, string>();
   const evidenceBytes = new Map<EvidenceSlot, number>();
   const evidenceValueCounts = new Map<string, number>();
+  // Wire-order sequence of each slot's current value. A Map keeps a slot's first insertion
+  // position when its value is replaced, so emitting in Map order could put an older frame
+  // after a newer one; Gemini billing takes the last cumulative usage.
+  const evidenceSequence = new Map<EvidenceSlot, number>();
+  let nextEvidenceSequence = 0;
   const encoder = new TextEncoder();
   let retainedByteTotal = 0;
   let drainComplete = false;
@@ -528,7 +537,10 @@ export function createClientAbortMeteringObserver(
 
   const setEvidence = (slot: EvidenceSlot, value: string): void => {
     const previous = evidence.get(slot);
-    if (previous === value) return;
+    if (previous === value) {
+      evidenceSequence.set(slot, ++nextEvidenceSequence);
+      return;
+    }
     const previousBytes = evidenceBytes.get(slot) ?? 0;
     const nextBytes = encoder.encode(value).length;
     const previousCount = previous ? (evidenceValueCounts.get(previous) ?? 0) : 0;
@@ -548,6 +560,7 @@ export function createClientAbortMeteringObserver(
       }
     }
     evidence.set(slot, value);
+    evidenceSequence.set(slot, ++nextEvidenceSequence);
     evidenceBytes.set(slot, nextBytes);
     evidenceValueCounts.set(value, nextCount + 1);
     if (nextCount === 0) retainedByteTotal += nextBytes;
@@ -734,7 +747,18 @@ export function createClientAbortMeteringObserver(
         finished = true;
         framer.finish();
       }
-      const text = [...new Set(evidence.values())].join("");
+      // Unique frames in wire order (a frame retained in several slots sorts by its latest use).
+      const latestSequenceByValue = new Map<string, number>();
+      for (const [slot, value] of evidence) {
+        const sequence = evidenceSequence.get(slot) ?? 0;
+        if (sequence > (latestSequenceByValue.get(value) ?? -1)) {
+          latestSequenceByValue.set(value, sequence);
+        }
+      }
+      const text = [...latestSequenceByValue.entries()]
+        .sort((left, right) => left[1] - right[1])
+        .map(([value]) => value)
+        .join("");
       return {
         text,
         sawContent,

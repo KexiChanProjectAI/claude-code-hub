@@ -90,6 +90,10 @@ export const ModelPriceUpdateResultSchema = z.object({
   failed: z.array(z.string()).describe("Failed model names."),
   total: z.number().int().min(0).describe("Total processed models."),
   skippedConflicts: z.array(z.string()).optional().describe("Skipped manual-conflict model names."),
+  failedReasons: z
+    .record(z.string(), z.string())
+    .optional()
+    .describe("Failure reason by model name, when known (for example invalid dynamic pricing)."),
 });
 
 export const ModelPriceSyncConflictSchema = z.object({
@@ -114,7 +118,7 @@ export const SingleModelPriceSchema = z
   .object({
     modelName: z.string().trim().min(1).describe("Model name."),
     displayName: z.string().trim().optional().describe("Display name."),
-    mode: z.enum(["chat", "image_generation", "completion"]).describe("Model pricing mode."),
+    mode: ModelPriceModeSchema,
     litellmProvider: z.string().trim().optional().describe("LiteLLM provider."),
     supportsPromptCaching: z.boolean().optional().describe("Whether prompt caching is supported."),
     inputCostPerToken: NonNegativePriceSchema,

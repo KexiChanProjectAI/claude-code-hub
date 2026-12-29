@@ -407,6 +407,9 @@ func (e *execution) drainLoser(attempt *hedgeAttempt, prepared *preparedStream) 
 	for _, part := range prepared.prefix {
 		observe(part)
 	}
+	// The buffered prefix alone completed the evidence: the loser finished upstream when the
+	// prefix arrived (by the end of its pre-commit phase), not when the drain replays it.
+	completedInPrefix := stop
 
 	endedNaturally := prepared.readerDone
 	if !endedNaturally && !stop {
@@ -444,6 +447,19 @@ func (e *execution) drainLoser(attempt *hedgeAttempt, prepared *preparedStream) 
 		UpstreamStatus: prepared.resp.StatusCode,
 		DrainComplete:  endedNaturally || terminalSeen,
 		MeteringText:   result.Text,
-		EndedAtMs:      time.Now().UnixMilli(),
+		EndedAtMs:      loserEndedAt(prepared, completedInPrefix, time.Now()).UnixMilli(),
 	}
+}
+
+// loserEndedAt picks a hedge loser's completion instant: the upstream EOF seen by the reader,
+// else the prefix arrival time when the buffered prefix already held the terminal evidence,
+// else now (the drain end).
+func loserEndedAt(prepared *preparedStream, completedInPrefix bool, now time.Time) time.Time {
+	if ms := prepared.reader.endedAtMs.Load(); ms > 0 {
+		return time.UnixMilli(ms)
+	}
+	if completedInPrefix && !prepared.firstTokenAt.IsZero() {
+		return prepared.firstTokenAt
+	}
+	return now
 }

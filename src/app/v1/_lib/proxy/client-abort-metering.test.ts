@@ -3,6 +3,7 @@ import {
   CLIENT_ABORT_METER_MAX_RETAINED_BYTES,
   createClientAbortMeteringObserver,
 } from "./client-abort-metering";
+import { parseUsageFromResponseText } from "./response-handler";
 
 const encoder = new TextEncoder();
 
@@ -322,6 +323,62 @@ describe("createClientAbortMeteringObserver", () => {
     expect(snapshot.text).toContain('"cache_write_tokens":2');
     expect(snapshot.text).toContain('"modality":"IMAGE"');
     expect(snapshot.text).not.toContain("not retained");
+  });
+
+  it("emits retained Gemini frames in wire order so the last cumulative usage wins", () => {
+    const frames = [
+      { usageMetadata: { promptTokenCount: 10 } },
+      {
+        model: "gemini-2.5-pro",
+        responseId: "resp-1",
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 20 },
+      },
+      {
+        candidates: [{ finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 100 },
+      },
+    ];
+    const wire = frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("");
+    const observer = createClientAbortMeteringObserver("gemini");
+    for (const frame of frames)
+      observer.observe(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+    const snapshot = observer.finish();
+
+    const full = parseUsageFromResponseText(wire, "gemini").usageMetrics;
+    const compact = parseUsageFromResponseText(snapshot.text, "gemini").usageMetrics;
+    expect(full?.output_tokens).toBe(100);
+    expect(compact?.output_tokens).toBe(full?.output_tokens);
+    expect(compact?.input_tokens).toBe(full?.input_tokens);
+    // Both frames are retained, the model-metadata frame (20) before the terminal frame (100).
+    expect(snapshot.text).toContain('"candidatesTokenCount":20');
+    expect(snapshot.text.indexOf('"candidatesTokenCount":20')).toBeLessThan(
+      snapshot.text.indexOf('"candidatesTokenCount":100')
+    );
+  });
+
+  it("retains Gemini cacheTokensDetails for per-modality cache deduction", () => {
+    const observer = createClientAbortMeteringObserver("gemini");
+    observer.observe(
+      encoder.encode(
+        `data: ${JSON.stringify({
+          candidates: [{ finishReason: "STOP" }],
+          usageMetadata: {
+            promptTokenCount: 200,
+            cachedContentTokenCount: 100,
+            candidatesTokenCount: 3,
+            promptTokensDetails: [
+              { modality: "TEXT", tokenCount: 100 },
+              { modality: "IMAGE", tokenCount: 100 },
+            ],
+            cacheTokensDetails: [{ modality: "IMAGE", tokenCount: 100 }, { ignored: "x" }],
+          },
+        })}\n\n`
+      )
+    );
+
+    const snapshot = observer.finish();
+    expect(snapshot.text).toContain('"cacheTokensDetails":[{"modality":"IMAGE","tokenCount":100}');
+    expect(snapshot.text).not.toContain("ignored");
   });
 
   it("handles comments, multi-line data, bare JSON tails, and malformed frames", () => {

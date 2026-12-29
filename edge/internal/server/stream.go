@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/ding113/claude-code-hub/edge/internal/capture"
@@ -25,6 +26,20 @@ type chunk struct {
 type chunkReader struct {
 	ch   chan chunk
 	stop chan struct{}
+	// endedAtMs is the epoch ms at which the upstream read returned its terminal
+	// error (EOF or failure), 0 while the body is still open. It is stamped on the
+	// reader goroutine, so it excludes time spent writing earlier chunks to a slow
+	// client.
+	endedAtMs atomic.Int64
+}
+
+// upstreamEndedAt returns when the upstream body finished, or fallback when the
+// reader has not seen the end (timeouts, aborts, client-gone drains).
+func (c *chunkReader) upstreamEndedAt(fallback time.Time) time.Time {
+	if ms := c.endedAtMs.Load(); ms > 0 {
+		return time.UnixMilli(ms)
+	}
+	return fallback
 }
 
 func newChunkReader(body io.Reader) *chunkReader {
@@ -34,6 +49,9 @@ func newChunkReader(body io.Reader) *chunkReader {
 		for {
 			buf := make([]byte, readChunkSize)
 			n, err := body.Read(buf)
+			if err != nil {
+				reader.endedAtMs.Store(time.Now().UnixMilli())
+			}
 			var data []byte
 			if n > 0 {
 				data = buf[:n]
@@ -271,6 +289,12 @@ func (e *execution) commitStream(run *attemptRun, prepared *preparedStream, lose
 	}
 
 	outcome := e.relay(step, reader, prepared.readerDone, deliver, &clientGone, &meteringDone, metering)
+	// Completion is when the upstream body ended, as seen by the reader goroutine,
+	// not when the last chunk reached a possibly slow client. Fall back to now (the
+	// relay end, still before the fixer tail flush and the hedge loser wait) when the
+	// stream stopped without an upstream end. The control plane bills time-of-day
+	// windows by this instant.
+	endedAt := reader.upstreamEndedAt(time.Now())
 
 	if streamFixer != nil && !clientGone {
 		if tail := streamFixer.Flush(); len(tail) > 0 {
@@ -350,7 +374,7 @@ func (e *execution) commitStream(run *attemptRun, prepared *preparedStream, lose
 				DispatchedAtMs:  dispatched.UnixMilli(),
 				FirstByteAtMs:   msPtr(firstByte),
 				FirstTokenAtMs:  msPtr(prepared.firstTokenAt),
-				EndedAtMs:       time.Now().UnixMilli(),
+				EndedAtMs:       endedAt.UnixMilli(),
 				HealthElapsedMs: time.Since(dispatched).Milliseconds(),
 			},
 			BytesToClient: bytesToClient,

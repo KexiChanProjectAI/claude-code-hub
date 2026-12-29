@@ -202,6 +202,86 @@ describe("v1 model price endpoints", () => {
     expect(forbidden.response.status).toBe(403);
   });
 
+  test("rejects a body modelName that differs from the path", async () => {
+    const { response, json } = await callV1Route({
+      method: "PUT",
+      pathname: "/api/v1/model-prices/gpt-5.5",
+      headers: { Authorization: "Bearer admin-token" },
+      body: { modelName: "other-model", mode: "chat" },
+    });
+    expect(response.status).toBe(400);
+    expect(json).toMatchObject({
+      errorCode: "model_price.name_mismatch",
+      errorParams: { pathModelName: "gpt-5.5", bodyModelName: "other-model" },
+    });
+    expect(upsertSingleModelPriceMock).not.toHaveBeenCalled();
+  });
+
+  test("accepts the responses mode and URL-encoded model names", async () => {
+    const body = { modelName: "org/model x", mode: "responses" };
+    const { response } = await callV1Route({
+      method: "PUT",
+      pathname: `/api/v1/model-prices/${encodeURIComponent("org/model x")}`,
+      headers: { Authorization: "Bearer admin-token" },
+      body,
+    });
+    expect(response.status).toBe(200);
+    expect(upsertSingleModelPriceMock).toHaveBeenCalledWith(body);
+  });
+
+  test("passes dynamic pricing error codes and params through to the client", async () => {
+    upsertSingleModelPriceMock.mockResolvedValueOnce({
+      ok: false,
+      error: "动态定价配置无效: time_based_pricing[0].start",
+      errorCode: "INVALID_DYNAMIC_PRICING",
+      errorParams: {
+        location: "time_based_pricing[0].start",
+        field: "time_based_pricing",
+        index: 0,
+        reason: "start",
+      },
+    });
+    const { response, json } = await callV1Route({
+      method: "PUT",
+      pathname: "/api/v1/model-prices/gpt-5.5",
+      headers: { Authorization: "Bearer admin-token" },
+      body: { modelName: "gpt-5.5", mode: "chat" },
+    });
+    expect(response.status).toBe(400);
+    expect(json).toMatchObject({
+      errorCode: "INVALID_DYNAMIC_PRICING",
+      errorParams: {
+        location: "time_based_pricing[0].start",
+        field: "time_based_pricing",
+        index: 0,
+        reason: "start",
+      },
+    });
+  });
+
+  test("passes provider-scoped dynamic pricing errors through to the client", async () => {
+    const errorParams = {
+      location: "pricing.google-vertex.time_based_pricing[0].provider_scope_unsupported",
+      field: "pricing.google-vertex.time_based_pricing",
+      index: 0,
+      reason: "provider_scope_unsupported",
+    };
+    upsertSingleModelPriceMock.mockResolvedValueOnce({
+      ok: false,
+      error: `动态定价配置无效: ${errorParams.location}`,
+      errorCode: "INVALID_DYNAMIC_PRICING",
+      errorParams,
+    });
+    const { response, json } = await callV1Route({
+      method: "PUT",
+      pathname: "/api/v1/model-prices/gpt-5.5",
+      headers: { Authorization: "Bearer admin-token" },
+      body: { modelName: "gpt-5.5", mode: "chat" },
+    });
+    expect(response.status).toBe(400);
+    expect(json).toMatchObject({ errorCode: "INVALID_DYNAMIC_PRICING", errorParams });
+  });
+
   test("documents model price REST paths", async () => {
     const { json } = await callV1Route({
       method: "GET",

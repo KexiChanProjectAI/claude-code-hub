@@ -179,4 +179,30 @@ describe("resolvePricingForModelRecords - cloud official", () => {
     expect(resolved?.resolvedPricingProviderKey).toBe("aaa");
     expect(resolved?.source).toBe("priority_fallback");
   });
+
+  it("detail fallback scores a node with long-context tiers higher", () => {
+    const record = makeCloudRecord({
+      pricing: {
+        aaa: { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 },
+        bbb: {
+          input_cost_per_token: 0.000001,
+          output_cost_per_token: 0.000002,
+          long_context_pricing_tiers: [{ threshold_tokens: 32000, input_multiplier: 2 }],
+        },
+      },
+      official_pricing_provider: undefined,
+    });
+    const resolved = resolvePricingForModelRecords({
+      provider: null,
+      primaryModelName: "mystery-model",
+      fallbackModelName: null,
+      primaryRecord: record,
+      fallbackRecord: null,
+    });
+
+    expect(resolved?.resolvedPricingProviderKey).toBe("bbb");
+    expect(resolved?.priceData.long_context_pricing_tiers).toEqual([
+      { threshold_tokens: 32000, input_multiplier: 2 },
+    ]);
+  });
 });

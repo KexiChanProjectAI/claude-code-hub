@@ -83,6 +83,7 @@ vi.mock("@/app/v1/_lib/proxy/errors", async (importOriginal) => {
   };
 });
 
+import { getBillingCompletedAt } from "@/app/v1/_lib/proxy/dynamic-pricing";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
 import { ProxyError } from "@/app/v1/_lib/proxy/errors";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
@@ -854,5 +855,93 @@ describe("ProxyError.getClientSafeMessage - FAKE_200 sanitization", () => {
     expect(msg).not.toContain("s3cretValue");
     expect(msg).toContain("[PATH]");
     expect(msg).toContain("Upstream detail:");
+  });
+});
+
+describe("ProxyForwarder - non-stream completion time from body inspection", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const jsonResponse = (body: string, withLength = true) =>
+    new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        ...(withLength ? { "content-length": String(body.length) } : {}),
+      },
+    });
+
+  test("an accepted, fully inspected JSON body bills at its EOF, before slow commit work", async () => {
+    const session = createSession();
+    session.setProvider(createProvider({ id: 1 }));
+    const doForward = vi.spyOn(ProxyForwarder as any, "doForward");
+    doForward.mockResolvedValueOnce(jsonResponse(JSON.stringify({ type: "message", ok: 1 })));
+    let commitStartedAt = 0;
+    const realCommit = ProxyForwarder.commitNonStreamSuccess.bind(ProxyForwarder);
+    const commit = vi
+      .spyOn(ProxyForwarder, "commitNonStreamSuccess")
+      .mockImplementation(async (params) => {
+        commitStartedAt = Date.now();
+        // Endpoint accounting / session binding taking long enough to cross a boundary.
+        await sleep(40);
+        return realCommit(params);
+      });
+    try {
+      const response = await ProxyForwarder.send(session);
+      await sleep(20);
+      await response.text();
+      const billedAt = getBillingCompletedAt(session).getTime();
+      expect(commitStartedAt).toBeGreaterThan(0);
+      expect(billedAt).toBeLessThanOrEqual(commitStartedAt);
+    } finally {
+      commit.mockRestore();
+    }
+  });
+
+  test("a failed attempt's inspection EOF is not used; the accepted attempt's is", async () => {
+    const provider2 = createProvider({ id: 2, name: "p2", key: "k2" });
+    const session = createSession();
+    session.setProvider(createProvider({ id: 1 }));
+    mocks.pickRandomProviderWithExclusion.mockResolvedValueOnce(provider2);
+    const htmlBody =
+      "<!doctype html><html><head><title>x</title></head><body>blocked</body></html>";
+    const doForward = vi.spyOn(ProxyForwarder as any, "doForward");
+    doForward.mockResolvedValueOnce(
+      new Response(htmlBody, {
+        status: 200,
+        headers: { "content-type": "text/html", "content-length": String(htmlBody.length) },
+      })
+    );
+    let secondDispatchedAt = 0;
+    doForward.mockImplementationOnce(async () => {
+      await sleep(30);
+      secondDispatchedAt = Date.now();
+      return jsonResponse(JSON.stringify({ type: "message", ok: 2 }));
+    });
+
+    const response = await ProxyForwarder.send(session);
+    expect(doForward).toHaveBeenCalledTimes(2);
+    await response.text();
+    const billedAt = getBillingCompletedAt(session).getTime();
+    expect(secondDispatchedAt).toBeGreaterThan(0);
+    expect(billedAt).toBeGreaterThanOrEqual(secondDispatchedAt);
+  });
+
+  test("a truncated inspection read does not record a completion time", async () => {
+    const session = createSession();
+    session.setProvider(createProvider({ id: 1 }));
+    // No content-length: inspected, but larger than the 32 KiB inspection cap.
+    const big = JSON.stringify({ type: "message", pad: "x".repeat(40 * 1024) });
+    const doForward = vi.spyOn(ProxyForwarder as any, "doForward");
+    doForward.mockResolvedValueOnce(jsonResponse(big, false));
+
+    const response = await ProxyForwarder.send(session);
+    await sleep(30);
+    const afterSendAt = Date.now();
+    expect((await response.text()).length).toBe(big.length);
+    // Nothing was marked, so billing time is taken on first use (now), not at inspection.
+    expect(getBillingCompletedAt(session).getTime()).toBeGreaterThanOrEqual(afterSendAt);
   });
 });

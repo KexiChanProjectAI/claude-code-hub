@@ -22048,6 +22048,10 @@ export interface operations {
                         total: number;
                         /** @description Skipped manual-conflict model names. */
                         skippedConflicts?: string[];
+                        /** @description Failure reason by model name, when known (for example invalid dynamic pricing). */
+                        failedReasons?: {
+                            [key: string]: string;
+                        };
                     };
                 };
             };
@@ -22426,6 +22430,10 @@ export interface operations {
                         total: number;
                         /** @description Skipped manual-conflict model names. */
                         skippedConflicts?: string[];
+                        /** @description Failure reason by model name, when known (for example invalid dynamic pricing). */
+                        failedReasons?: {
+                            [key: string]: string;
+                        };
                     };
                 };
             };
@@ -22603,7 +22611,7 @@ export interface operations {
                      * @description Model pricing mode.
                      * @enum {string}
                      */
-                    mode: "chat" | "image_generation" | "completion";
+                    mode: "chat" | "image_generation" | "completion" | "responses";
                     /** @description LiteLLM provider. */
                     litellmProvider?: string;
                     /** @description Whether prompt caching is supported. */

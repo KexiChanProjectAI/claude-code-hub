@@ -23,6 +23,7 @@ export type SpecialSetting =
   | AnthropicCacheTtlHeaderOverrideSpecialSetting
   | AnthropicContext1mHeaderOverrideSpecialSetting
   | LongContextPricingSpecialSetting
+  | TimeBasedPricingSpecialSetting
   | GeminiFunctionIdRectifierSpecialSetting
   | CyberRiskFallbackSpecialSetting
   | OpenRouterUpstreamProviderSpecialSetting
@@ -164,6 +165,32 @@ export type LongContextPricingSpecialSetting = {
   hit: boolean;
   pricingScope: "request" | "session" | null;
   thresholdTokens: number | null;
+  /** 触发判断使用的输入上下文 token 数 */
+  observedInputTokens?: number | null;
+  /** true 表示本次未超阈值，因同会话此前命中 session 档位而沿用 */
+  sticky?: boolean;
+};
+
+/**
+ * 分时定价审计
+ *
+ * 用于记录：请求按完成时间命中了模型的分时定价窗口，费用按窗口倍率调整。
+ */
+export type TimeBasedPricingSpecialSetting = {
+  type: "time_based_pricing";
+  scope: "billing";
+  hit: boolean;
+  windowIndex: number;
+  label: string | null;
+  timezone: string;
+  start: string;
+  end: string;
+  /** 用于匹配窗口的请求完成时间（ISO） */
+  billedAt: string;
+  inputMultiplier: number;
+  outputMultiplier: number;
+  cacheCreationMultiplier: number;
+  cacheReadMultiplier: number;
 };
 
 /**

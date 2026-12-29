@@ -43,6 +43,7 @@ describe("SessionManager.terminateSession", () => {
       eval: vi.fn(() => pipelineRef),
       zrem: vi.fn(() => pipelineRef),
       hdel: vi.fn(() => pipelineRef),
+      set: vi.fn(() => pipelineRef),
       exec: vi.fn(async () => [[null, 1]]),
     };
 
@@ -233,6 +234,14 @@ describe("SessionManager.terminateSession", () => {
     );
     expect(pipelineRef.del).not.toHaveBeenCalledWith(`session:${sessionId}:provider`);
     expect(pipelineRef.del).not.toHaveBeenCalledWith(`session:${sessionId}:key`);
+    // session 档位被清除并写入终止标记
+    expect(pipelineRef.del).toHaveBeenCalledWith(`long_context_tier:{7:${sessionId}}`);
+    expect(pipelineRef.set).toHaveBeenCalledWith(
+      `long_context_tier:{7:${sessionId}}:terminated`,
+      expect.any(String),
+      "EX",
+      21600
+    );
   });
 
   it("preserves shared Session state after scoped versioned termination linearizes on the old Provider", async () => {

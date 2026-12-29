@@ -185,6 +185,14 @@ export type CyberRiskFallbackState = {
   readonly model: string;
 };
 
+/** 请求准入时记录的 session 长上下文档位（计费模型 -> 阈值），见 proxy/dynamic-pricing.ts */
+export interface AdmissionStickyTiers {
+  keyId: number | string;
+  sessionId: string;
+  /** [字段, 阈值, 生效时刻]；生效时刻缺省或为 null 表示旧数据，视为一直有效。同一字段可有多条 */
+  tiers: Array<[string, number] | [string, number, number | null]>;
+}
+
 export interface EdgeSessionSnapshot {
   v: 1;
   startTime: number;
@@ -239,6 +247,8 @@ export interface EdgeSessionSnapshot {
   providersSnapshot: Provider[] | null;
   providerSessionRefs: Array<[number, Array<{ retainOnSuccess: boolean }>]>;
   sessionBindingSnapshot: SessionBindingSnapshot | null;
+  // Optional for compatibility with snapshots persisted before this field existed
+  admissionStickyTiers?: AdmissionStickyTiers | null;
 }
 
 export class ProxySession {
@@ -323,6 +333,8 @@ export class ProxySession {
   // 派生上游会话头（x-opencode-session）用的种子：hedge/discovery 影子会话会清空 sessionId，
   // 但上游的缓存亲和仍应跟随父请求，所以单独留一份不会被清空的副本。
   upstreamSessionSeed: string | null = null;
+  /** 准入时的 session 档位快照（已解析）；随 edge 快照跨 worker 往返 */
+  admissionStickyTiers: AdmissionStickyTiers | null = null;
   // 客户端或补全器已建立连续身份时，单条增量请求也应参与供应商复用。
   // 内容哈希/随机降级身份仍依赖上下文长度，避免相同短提示串到同一供应商会话。
   private allowSingleTurnProviderReuse = false;
@@ -714,6 +726,7 @@ export class ProxySession {
       providersSnapshot: this.providersSnapshot,
       providerSessionRefs: Array.from(this.providerSessionRefs.entries()),
       sessionBindingSnapshot: this.sessionBindingSnapshot,
+      admissionStickyTiers: this.admissionStickyTiers,
     };
   }
 
@@ -780,6 +793,7 @@ export class ProxySession {
     session.providersSnapshot = snapshot.providersSnapshot;
     session.providerSessionRefs = new Map(snapshot.providerSessionRefs);
     session.sessionBindingSnapshot = snapshot.sessionBindingSnapshot;
+    session.admissionStickyTiers = snapshot.admissionStickyTiers ?? null;
     return session;
   }
 

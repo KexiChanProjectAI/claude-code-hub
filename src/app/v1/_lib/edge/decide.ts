@@ -14,6 +14,7 @@ import { SessionTracker } from "@/lib/session-tracker";
 import type { SystemSettings } from "@/types/system-config";
 import { ProxyAuthenticator } from "../proxy/auth-guard";
 import { ProxyClientGuard } from "../proxy/client-guard";
+import { settleAdmissionStickyTiers } from "../proxy/dynamic-pricing";
 import { ProxyErrorHandler } from "../proxy/error-handler";
 import { attachSessionIdToErrorResponse } from "../proxy/error-session-id";
 import { detectFormatByEndpoint } from "../proxy/format-mapper";
@@ -242,6 +243,9 @@ async function decideOnce(digest: RequestDigest, edgeId: string): Promise<Decide
     startedAt: Date.now(),
     config: buildRoutingTraceConfig(settings, resolveRoutingTraceSessionTtlSeconds()),
   });
+
+  // 准入时的 session 档位快照随会话快照持久化，complete 落在其他 worker 时也可用
+  await settleAdmissionStickyTiers(session);
 
   const state: EdgeRequestState = {
     v: 1,

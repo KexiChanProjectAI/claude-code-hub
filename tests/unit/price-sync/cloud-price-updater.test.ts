@@ -233,6 +233,9 @@ describe("syncCloudPriceTableToDatabase", () => {
     expect(processPriceTableInternal).toHaveBeenCalledTimes(1);
     const [jsonContent, overwrite, source] = vi.mocked(processPriceTableInternal).mock.calls[0];
     expect(source).toBe("cloud");
+    expect(vi.mocked(processPriceTableInternal).mock.calls[0][3]).toEqual({
+      trustCptProviderNodes: true,
+    });
     expect(overwrite).toBeUndefined();
     const models = JSON.parse(jsonContent as string);
     expect(models.m1.vendor).toBe("anthropic");
@@ -243,8 +246,119 @@ describe("syncCloudPriceTableToDatabase", () => {
     expect(vi.mocked(deleteCloudPricesNotIn)).toHaveBeenCalledWith(["m1"]);
     const { upsertCloudPricingCatalog } = await import("@/repository/cloud-pricing-catalog");
     expect(vi.mocked(upsertCloudPricingCatalog)).toHaveBeenCalledWith(
-      expect.objectContaining({ version: "test-version+cvt1", modelCount: 1 })
+      expect.objectContaining({ version: "test-version+cvt11", modelCount: 1 })
     );
+  });
+
+  it("does not record the converter fingerprint when some model writes failed", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => buildCptJson({ version: "partial-version" }),
+      }))
+    );
+
+    const { processPriceTableInternal } = await import("@/actions/model-prices");
+    vi.mocked(processPriceTableInternal).mockResolvedValue({
+      ok: true,
+      data: { added: [], updated: [], unchanged: [], failed: ["m1"], total: 1 },
+    } as any);
+    const { countCloudModelPrices } = await import("@/repository/model-price");
+    vi.mocked(countCloudModelPrices).mockResolvedValue(0);
+
+    const { syncCloudPriceTableToDatabase } = await import("@/lib/price-sync/cloud-price-updater");
+    const result = await syncCloudPriceTableToDatabase();
+    expect(result.ok).toBe(true);
+
+    const { upsertCloudPricingCatalog } = await import("@/repository/cloud-pricing-catalog");
+    const recorded = vi.mocked(upsertCloudPricingCatalog).mock.calls.at(-1)?.[0];
+    expect(recorded?.version).toBe("partial-version");
+    expect(recorded?.version).not.toContain("+cvt");
+  });
+
+  it("keeps rows of models that failed conversion and does not record the fingerprint", async () => {
+    const table = JSON.parse(buildCptJson({ version: "partial-convert" }));
+    table.models.push({
+      slug: "anthropic/m2",
+      model_name: "m2",
+      vendor: "anthropic",
+      display_name: "Model Two",
+      aliases: ["m2-alias"],
+      model_type: "chat",
+      pricing: [
+        {
+          provider: "anthropic",
+          official: true,
+          source: "test",
+          charges: { prompt: { unit: "per_M_tokens", price: "3" } },
+          tracks: [null],
+        },
+      ],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify(table) }))
+    );
+
+    const { processPriceTableInternal } = await import("@/actions/model-prices");
+    vi.mocked(processPriceTableInternal).mockResolvedValue({
+      ok: true,
+      data: { added: ["m1"], updated: [], unchanged: [], failed: [], total: 1 },
+    } as any);
+    const { countCloudModelPrices, deleteCloudPricesNotIn } = await import(
+      "@/repository/model-price"
+    );
+    vi.mocked(countCloudModelPrices).mockResolvedValue(2);
+
+    const { syncCloudPriceTableToDatabase } = await import("@/lib/price-sync/cloud-price-updater");
+    const result = await syncCloudPriceTableToDatabase();
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data.failed.sort()).toEqual(["m2", "m2-alias"]);
+      expect(result.data.failedReasons?.m2).toBe("CPT_CONVERSION_FAILED: malformed_track");
+      const { added, updated, unchanged, failed, total } = result.data;
+      expect(total).toBe(3);
+      expect(total).toBe(added.length + updated.length + unchanged.length + failed.length);
+    }
+
+    const written = JSON.parse(vi.mocked(processPriceTableInternal).mock.calls[0][0] as string);
+    expect(Object.keys(written)).toEqual(["m1"]);
+    expect(vi.mocked(deleteCloudPricesNotIn)).toHaveBeenCalledWith(["m1", "m2", "m2-alias"]);
+    const { upsertCloudPricingCatalog } = await import("@/repository/cloud-pricing-catalog");
+    const recorded = vi.mocked(upsertCloudPricingCatalog).mock.calls.at(-1)?.[0];
+    expect(recorded?.version).toBe("partial-convert");
+  });
+
+  it("does not record the converter fingerprint when stale-row cleanup fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => buildCptJson({ version: "cleanup-version" }),
+      }))
+    );
+
+    const { processPriceTableInternal } = await import("@/actions/model-prices");
+    vi.mocked(processPriceTableInternal).mockResolvedValue({
+      ok: true,
+      data: { added: ["m1"], updated: [], unchanged: [], failed: [], total: 1 },
+    } as any);
+    const { countCloudModelPrices, deleteCloudPricesNotIn } = await import(
+      "@/repository/model-price"
+    );
+    vi.mocked(countCloudModelPrices).mockResolvedValue(1);
+    vi.mocked(deleteCloudPricesNotIn).mockRejectedValueOnce(new Error("db down"));
+
+    const { syncCloudPriceTableToDatabase } = await import("@/lib/price-sync/cloud-price-updater");
+    const result = await syncCloudPriceTableToDatabase();
+    expect(result.ok).toBe(true);
+
+    const { upsertCloudPricingCatalog } = await import("@/repository/cloud-pricing-catalog");
+    const recorded = vi.mocked(upsertCloudPricingCatalog).mock.calls.at(-1)?.[0];
+    expect(recorded?.version).toBe("cleanup-version");
   });
 
   it("fails without deleting rows when all models convert to empty", async () => {
@@ -341,7 +455,7 @@ describe("syncCloudPriceTableToDatabase", () => {
 
     const { getCloudPricingCatalog } = await import("@/repository/cloud-pricing-catalog");
     vi.mocked(getCloudPricingCatalog).mockResolvedValue({
-      version: "same-version+cvt1",
+      version: "same-version+cvt11",
       currency: "USD",
       refreshedAt: null,
       providers: {},
@@ -364,6 +478,60 @@ describe("syncCloudPriceTableToDatabase", () => {
     expect(processPriceTableInternal).not.toHaveBeenCalled();
   });
 
+  it("does not take the unchanged shortcut when some models failed conversion", async () => {
+    const table = JSON.parse(buildCptJson({ version: "same-version" }));
+    table.models.push({
+      ...table.models[0],
+      slug: "anthropic/m2",
+      model_name: "m2",
+      pricing: [
+        {
+          ...table.models[0].pricing[0],
+          charges: {
+            prompt: { unit: "per_M_tokens", price: "3" },
+            completion: { unit: "per_M_tokens", price: "n/a" },
+          },
+        },
+      ],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify(table) }))
+    );
+    const { getCloudPricingCatalog } = await import("@/repository/cloud-pricing-catalog");
+    vi.mocked(getCloudPricingCatalog).mockResolvedValue({
+      version: "same-version+cvt11",
+      currency: "USD",
+      refreshedAt: null,
+      providers: {},
+      vendors: [],
+      modelCount: 1,
+      syncedAt: null,
+    });
+    const { countCloudModelPrices, deleteCloudPricesNotIn } = await import(
+      "@/repository/model-price"
+    );
+    vi.mocked(countCloudModelPrices).mockResolvedValue(1);
+    const { processPriceTableInternal } = await import("@/actions/model-prices");
+    vi.mocked(processPriceTableInternal).mockResolvedValue({
+      ok: true,
+      data: { added: [], updated: [], unchanged: ["m1"], failed: [], total: 1 },
+    } as any);
+
+    const { syncCloudPriceTableToDatabase } = await import("@/lib/price-sync/cloud-price-updater");
+    const result = await syncCloudPriceTableToDatabase();
+
+    expect(processPriceTableInternal).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data.unchanged).toEqual(["m1"]);
+      expect(result.data.failed).toEqual(["m2"]);
+      expect(result.data.failedReasons?.m2).toBe("CPT_CONVERSION_FAILED: malformed_value");
+      expect(result.data.total).toBe(2);
+    }
+    expect(vi.mocked(deleteCloudPricesNotIn)).toHaveBeenCalledWith(["m1", "m2"]);
+  });
+
   it("does not skip when overwriteManual is provided even if version matches", async () => {
     vi.stubGlobal(
       "fetch",
@@ -376,7 +544,7 @@ describe("syncCloudPriceTableToDatabase", () => {
 
     const { getCloudPricingCatalog } = await import("@/repository/cloud-pricing-catalog");
     vi.mocked(getCloudPricingCatalog).mockResolvedValue({
-      version: "same-version+cvt1",
+      version: "same-version+cvt11",
       currency: "USD",
       refreshedAt: null,
       providers: {},

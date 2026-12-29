@@ -1124,4 +1124,153 @@ describe("extractUsageMetrics", () => {
       expect(result.usageMetrics?.output_tokens).toBe(200);
     });
   });
+
+  describe("Gemini JSON-array bodies", () => {
+    const usage = (prompt: number, output: number) => ({
+      promptTokenCount: prompt,
+      candidatesTokenCount: output,
+      totalTokenCount: prompt + output,
+    });
+
+    it("takes the last cumulative usage, not the first, for plain usage records", () => {
+      const body = JSON.stringify([
+        { candidates: [{ content: { parts: [{ text: "a" }] } }], usage: usage(10, 1) },
+        { candidates: [{ content: { parts: [{ text: "b" }] } }], usage: usage(10, 5) },
+        { candidates: [{ finishReason: "STOP" }], usage: usage(10, 9) },
+      ]);
+      const result = parseUsageFromResponseText(body, "gemini");
+      expect(result.usageMetrics?.input_tokens).toBe(10);
+      expect(result.usageMetrics?.output_tokens).toBe(9);
+    });
+
+    it("reads wrapped response.usage and response.usageMetadata from the last element", () => {
+      const body = JSON.stringify([
+        { response: { usageMetadata: usage(4, 1) } },
+        { response: { usage: usage(4, 6) } },
+      ]);
+      const result = parseUsageFromResponseText(body, "gemini-cli");
+      expect(result.usageMetrics?.output_tokens).toBe(6);
+
+      const metadataLast = JSON.stringify([
+        { response: { usage: usage(4, 1) } },
+        { response: { usageMetadata: usage(4, 8) } },
+      ]);
+      expect(parseUsageFromResponseText(metadataLast, "gemini").usageMetrics?.output_tokens).toBe(
+        8
+      );
+    });
+
+    it("prefers usageMetadata over usage within the same element, like the NDJSON path", () => {
+      const body = JSON.stringify([
+        { usageMetadata: usage(3, 2), usage: { prompt_tokens: 99, completion_tokens: 99 } },
+      ]);
+      const result = parseUsageFromResponseText(body, "gemini");
+      expect(result.usageMetrics?.input_tokens).toBe(3);
+      expect(result.usageMetrics?.output_tokens).toBe(2);
+    });
+
+    it("keeps first-record usage for non-Gemini JSON arrays", () => {
+      const body = JSON.stringify([
+        { usage: { input_tokens: 5, output_tokens: 1 } },
+        { usage: { input_tokens: 5, output_tokens: 7 } },
+      ]);
+      expect(parseUsageFromResponseText(body, "claude").usageMetrics?.output_tokens).toBe(1);
+    });
+  });
+
+  describe("Gemini dual-format usage (native usageMetadata and compat usage together)", () => {
+    // Same 110K prompt incl. 30K cached, reported both natively and in OpenAI compat form.
+    const usageMetadata = {
+      promptTokenCount: 110_000,
+      cachedContentTokenCount: 30_000,
+      candidatesTokenCount: 500,
+      totalTokenCount: 110_500,
+    };
+    const usage = {
+      prompt_tokens: 110_000,
+      completion_tokens: 500,
+      total_tokens: 110_500,
+      prompt_tokens_details: { cached_tokens: 30_000 },
+    };
+    const event = { candidates: [{ finishReason: "STOP" }], usage, usageMetadata };
+    const shapes: Array<[string, string]> = [
+      ["JSON object", JSON.stringify(event)],
+      [
+        "wrapped response",
+        JSON.stringify({ response: { candidates: event.candidates, usage, usageMetadata } }),
+      ],
+      ["JSON array", JSON.stringify([{ candidates: [] }, event])],
+      ["NDJSON", `${JSON.stringify({ candidates: [] })}\n${JSON.stringify(event)}\n`],
+      ["SSE", `data: ${JSON.stringify({ candidates: [] })}\n\ndata: ${JSON.stringify(event)}\n\n`],
+    ];
+
+    for (const providerType of ["gemini", "gemini-cli"] as const) {
+      for (const [shape, body] of shapes) {
+        it(`${providerType} ${shape}: bills native usageMetadata (80K input + 30K cache read)`, () => {
+          const { usageMetrics } = parseUsageFromResponseText(body, providerType);
+          expect(usageMetrics?.input_tokens).toBe(80_000);
+          expect(usageMetrics?.cache_read_input_tokens).toBe(30_000);
+          expect(usageMetrics?.output_tokens).toBe(500);
+        });
+      }
+    }
+
+    it("wrapped native usageMetadata wins over root compat usage", () => {
+      const body = JSON.stringify({ usage, response: { usageMetadata } });
+      const { usageMetrics } = parseUsageFromResponseText(body, "gemini");
+      expect(usageMetrics?.input_tokens).toBe(80_000);
+    });
+
+    it("falls back to compat usage only when native usageMetadata does not extract", () => {
+      const body = JSON.stringify({ usage, usageMetadata: { unrelated: true } });
+      const { usageMetrics } = parseUsageFromResponseText(body, "gemini");
+      // OpenAI-shaped compat usage: cached tokens are a subset of prompt_tokens.
+      expect(usageMetrics?.input_tokens).toBe(80_000);
+      expect(usageMetrics?.cache_read_input_tokens).toBe(30_000);
+    });
+
+    const compatOnly = { candidates: [{ finishReason: "STOP" }], usage };
+    const compatShapes: Array<[string, string]> = [
+      ["JSON object", JSON.stringify(compatOnly)],
+      ["wrapped response", JSON.stringify({ response: compatOnly })],
+      ["JSON array", JSON.stringify([{ candidates: [] }, compatOnly])],
+      ["NDJSON", `${JSON.stringify({ candidates: [] })}\n${JSON.stringify(compatOnly)}\n`],
+      [
+        "SSE",
+        `data: ${JSON.stringify({ candidates: [] })}\n\ndata: ${JSON.stringify(compatOnly)}\n\n`,
+      ],
+    ];
+    for (const providerType of ["gemini", "gemini-cli"] as const) {
+      for (const [shape, body] of compatShapes) {
+        it(`${providerType} ${shape}: compat-only usage bills prompt minus cached (80K + 30K)`, () => {
+          const { usageMetrics } = parseUsageFromResponseText(body, providerType);
+          expect(usageMetrics?.input_tokens).toBe(80_000);
+          expect(usageMetrics?.cache_read_input_tokens).toBe(30_000);
+          expect(usageMetrics?.output_tokens).toBe(500);
+        });
+      }
+    }
+
+    it("Responses-shaped compat usage is subset-adjusted too", () => {
+      const body = JSON.stringify({
+        usage: {
+          input_tokens: 110_000,
+          output_tokens: 500,
+          input_tokens_details: { cached_tokens: 30_000 },
+        },
+      });
+      const { usageMetrics } = parseUsageFromResponseText(body, "gemini");
+      expect(usageMetrics?.input_tokens).toBe(80_000);
+      expect(usageMetrics?.cache_read_input_tokens).toBe(30_000);
+    });
+
+    it("Anthropic-shaped compat usage keeps disjoint cache buckets", () => {
+      const body = JSON.stringify({
+        usage: { input_tokens: 80_000, output_tokens: 500, cache_read_input_tokens: 30_000 },
+      });
+      const { usageMetrics } = parseUsageFromResponseText(body, "gemini");
+      expect(usageMetrics?.input_tokens).toBe(80_000);
+      expect(usageMetrics?.cache_read_input_tokens).toBe(30_000);
+    });
+  });
 });

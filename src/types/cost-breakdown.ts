@@ -51,4 +51,14 @@ export interface HedgeLoserBilling {
   outputTokens?: number;
   cacheCreationInputTokens?: number;
   cacheReadInputTokens?: number;
+  /** 该落败尝试命中的长上下文档位阈值（未命中时缺省） */
+  longContextThresholdTokens?: number;
+  /** 档位是否因同会话此前命中 session 档位而沿用 */
+  longContextSticky?: boolean;
+  /** 命中的分时窗口在 time_based_pricing 中的下标 */
+  timeBasedPricingIndex?: number;
+  /** 命中的分时窗口标签 */
+  timeBasedPricingLabel?: string | null;
+  /** 匹配分时窗口所用的完成时刻（ISO 8601） */
+  billedAt?: string;
 }

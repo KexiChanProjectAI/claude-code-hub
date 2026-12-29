@@ -10,6 +10,7 @@ import { SessionTracker } from "@/lib/session-tracker";
 import { completeCodexSessionIdentifiers } from "../codex/session-completer";
 import { getAffinityStore } from "./affinity/affinity-store";
 import { fingerprintsDeepestFirst, fingerprintTip } from "./affinity/fingerprint";
+import { captureAdmissionStickyTiers } from "./dynamic-pricing";
 import { computeSessionFingerprintChain, getEdgeDigestHints } from "./edge-digest-hints";
 import type { ProxySession } from "./session";
 
@@ -180,6 +181,9 @@ export class ProxySessionGuard {
       session.setSessionId(sessionId, {
         allowSingleTurnProviderReuse: clientSessionId !== null,
       });
+      // session 范围长上下文档位与会话同生命周期（限流关闭时 SessionManager 不会续期它）；
+      // 同时记录准入时的档位快照，长请求计费时记录即使已过期也不会掉档
+      captureAdmissionStickyTiers(session, keyId, sessionId);
       session.setSessionIdentityMetadata({
         identity: buildPublicSessionIdentity(sessionId, keyId),
         kind: "session_id",

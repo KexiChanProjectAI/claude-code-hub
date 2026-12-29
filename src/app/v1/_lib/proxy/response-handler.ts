@@ -24,16 +24,16 @@ import { CODEX_1M_CONTEXT_TOKEN_THRESHOLD } from "@/lib/special-attributes";
 import { isCacheEffectivenessEnabled } from "@/lib/system-settings/proxy-runtime";
 import type {
   CostBreakdown,
+  LongContextPricingMatch,
   RequestCostCalculationOptions,
-  ResolvedLongContextPricing,
 } from "@/lib/utils/cost-calculation";
 import {
   calculateRequestCost,
   calculateRequestCostBreakdown,
-  matchLongContextPricing,
   sanitizeMultiplier,
 } from "@/lib/utils/cost-calculation";
-import { COST_SCALE, Decimal } from "@/lib/utils/currency";
+import { COST_SCALE } from "@/lib/utils/currency";
+import type { ResolvedTimeBasedPricing } from "@/lib/utils/dynamic-pricing";
 import { isNonBillingEndpoint } from "@/lib/utils/performance-formatter";
 import { hasValidPriceData } from "@/lib/utils/price-data";
 import { isSSEText, parseSSEData } from "@/lib/utils/sse";
@@ -49,10 +49,14 @@ import {
   updateMessageRequestRoutingTrace,
   updateMessageRequestWinnerCost,
 } from "@/repository/message";
+import type { CacheTtlResolved } from "@/types/cache";
 import type { HedgeLoserBilling, StoredCostBreakdown } from "@/types/cost-breakdown";
 import type { Provider } from "@/types/provider";
 import type { SessionUsageUpdate } from "@/types/session";
-import type { LongContextPricingSpecialSetting } from "@/types/special-settings";
+import type {
+  LongContextPricingSpecialSetting,
+  TimeBasedPricingSpecialSetting,
+} from "@/types/special-settings";
 import { GeminiAdapter } from "../gemini/adapter";
 import type { GeminiResponse } from "../gemini/types";
 import { extractActualResponseModelForProvider, extractJsonChunks } from "./actual-response-model";
@@ -75,6 +79,12 @@ import {
   getDetachedStreamBudgetSnapshot,
 } from "./detached-stream-budget";
 import { isDiscoveryProtocolErrorPayload } from "./discovery-validity";
+import {
+  type DynamicPricing,
+  isBillableCost,
+  markResponseCompletedAt,
+  resolveDynamicPricing,
+} from "./dynamic-pricing";
 import { isClientAbortError, isTransportError } from "./errors";
 import { withOpenRouterUpstreamProvider } from "./openrouter-upstream-provider";
 import {
@@ -1383,36 +1393,124 @@ function ensureCodexServiceTierResultSpecialSetting(
 }
 
 function createLongContextPricingAudit(
-  pricing: ResolvedLongContextPricing
+  match: LongContextPricingMatch
 ): LongContextPricingSpecialSetting {
   return {
     type: "long_context_pricing",
     scope: "billing",
     hit: true,
-    pricingScope: pricing.scope,
-    thresholdTokens: pricing.thresholdTokens,
+    pricingScope: match.scope,
+    thresholdTokens: match.thresholdTokens,
+    observedInputTokens: match.observedInputTokens,
+    sticky: match.sticky,
   };
 }
 
-function ensureLongContextPricingAudit(
+function createTimeBasedPricingAudit(
+  dynamicPricing: DynamicPricing,
+  window: ResolvedTimeBasedPricing
+): TimeBasedPricingSpecialSetting {
+  return {
+    type: "time_based_pricing",
+    scope: "billing",
+    hit: true,
+    windowIndex: window.index,
+    label: window.label,
+    timezone: window.timezone,
+    start: window.start,
+    end: window.end,
+    billedAt: dynamicPricing.billedAt.toISOString(),
+    inputMultiplier: window.inputMultiplier,
+    outputMultiplier: window.outputMultiplier,
+    cacheCreationMultiplier: window.cacheCreationMultiplier,
+    cacheReadMultiplier: window.cacheReadMultiplier,
+  };
+}
+
+/** 在请求日志中记录命中的阶梯档位与分时窗口（每种只记一次） */
+/** hedge 落败尝试的动态定价审计字段（随 hedgeLosers 记录落库） */
+function buildHedgeLoserDynamicPricingAudit(
+  dynamicPricing: DynamicPricing
+): Partial<HedgeLoserBilling> {
+  const audit: Partial<HedgeLoserBilling> = {};
+  const match = dynamicPricing.longContextMatch;
+  const flatThreshold = dynamicPricing.flatLongContextThresholdTokens ?? null;
+  if (match) {
+    audit.longContextThresholdTokens = match.thresholdTokens;
+    audit.longContextSticky = match.sticky;
+  } else if (flatThreshold !== null) {
+    audit.longContextThresholdTokens = flatThreshold;
+    audit.longContextSticky = false;
+  }
+  const window = dynamicPricing.timeBasedPricing;
+  if (window) {
+    audit.timeBasedPricingIndex = window.index;
+    audit.timeBasedPricingLabel = window.label;
+  }
+  if (match || flatThreshold !== null || window)
+    audit.billedAt = dynamicPricing.billedAt.toISOString();
+  return audit;
+}
+
+/**
+ * 记录本次计费命中的动态定价规则。未实际记账（costUsd 为 null）的请求不记录；但按价格本身可计费、
+ * 只是供应商 / 分组倍率为 0 而免收的请求（pricedAtZeroMultiplier）仍记录命中的规则。
+ */
+function ensureDynamicPricingAudit(
   session: ProxySession,
-  pricing: ResolvedLongContextPricing | null
+  costUpdateResult: {
+    costUsd: string | null;
+    dynamicPricing: DynamicPricing | null;
+    pricedAtZeroMultiplier?: boolean;
+  }
 ): void {
-  if (!pricing) {
+  const { dynamicPricing } = costUpdateResult;
+  if (
+    !dynamicPricing ||
+    (costUpdateResult.costUsd === null && costUpdateResult.pricedAtZeroMultiplier !== true)
+  ) {
     return;
   }
 
-  const existing = session
-    .getSpecialSettings()
-    ?.find(
+  const settings = session.getSpecialSettings() ?? [];
+  const match = dynamicPricing.longContextMatch;
+  if (
+    match &&
+    !settings.some(
       (setting) =>
         setting.type === "long_context_pricing" &&
-        setting.pricingScope === pricing.scope &&
-        setting.thresholdTokens === pricing.thresholdTokens
-    );
+        setting.pricingScope === match.scope &&
+        setting.thresholdTokens === match.thresholdTokens
+    )
+  ) {
+    session.addSpecialSetting(createLongContextPricingAudit(match));
+  }
 
-  if (!existing) {
-    session.addSpecialSetting(createLongContextPricingAudit(pricing));
+  // 由旧版平铺 200K/272K 价计费时同样记录档位命中
+  const flatThreshold = dynamicPricing.flatLongContextThresholdTokens ?? null;
+  if (
+    !match &&
+    flatThreshold !== null &&
+    !settings.some(
+      (setting) =>
+        setting.type === "long_context_pricing" &&
+        setting.pricingScope === "request" &&
+        setting.thresholdTokens === flatThreshold
+    )
+  ) {
+    session.addSpecialSetting({
+      type: "long_context_pricing",
+      scope: "billing",
+      hit: true,
+      pricingScope: "request",
+      thresholdTokens: flatThreshold,
+      sticky: false,
+    });
+  }
+
+  const window = dynamicPricing.timeBasedPricing;
+  if (window && !settings.some((setting) => setting.type === "time_based_pricing")) {
+    session.addSpecialSetting(createTimeBasedPricingAudit(dynamicPricing, window));
   }
 }
 
@@ -1420,7 +1518,7 @@ function buildCostCalculationOptions(
   costMultiplier: number,
   context1mApplied: boolean,
   priorityServiceTierApplied: boolean,
-  longContextPricing: ResolvedLongContextPricing | null,
+  dynamicPricing: DynamicPricing | null,
   groupCostMultiplier: number = 1
 ): RequestCostCalculationOptions {
   return {
@@ -1428,7 +1526,8 @@ function buildCostCalculationOptions(
     groupMultiplier: groupCostMultiplier,
     context1mApplied,
     priorityServiceTierApplied,
-    longContextPricing,
+    longContextPricing: dynamicPricing?.longContextPricing ?? null,
+    timeBasedPricing: dynamicPricing?.timeBasedPricing ?? null,
   };
 }
 
@@ -1658,7 +1757,9 @@ export async function resolveBillableUsageMetricsForCost(
   provider: Provider | null,
   usageMetrics: UsageMetrics | null,
   statusCode: number,
-  responseText?: string | null
+  responseText?: string | null,
+  /** hedge 落败者的计费模型快照：共享 session 可能已被胜者改写为其他模型 */
+  billingModelOverride?: { originalModel: string | null; redirectedModel: string | null }
 ): Promise<UsageMetrics | null> {
   if (isNonBillingUsageEndpoint(session)) {
     return null;
@@ -1719,7 +1820,10 @@ export async function resolveBillableUsageMetricsForCost(
 
   let resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>>;
   try {
-    resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+    resolvedPricing = await session.getResolvedPricingByBillingSource(
+      provider,
+      billingModelOverride
+    );
   } catch (error) {
     logger.error("[CostCalculation] Failed to resolve per-request pricing, skipping billing", {
       error: error instanceof Error ? error.message : String(error),
@@ -2818,6 +2922,9 @@ export class ProxyResponseHandler {
     const messageContext = session.messageContext;
     const provider = session.provider;
     const discoveryLeaseLifecycle = startDiscoveryLeaseLifecycle(session);
+    // 在 deferred 元数据被消费前记录：对冲胜者开启败者计费时，胜者成本需用败者感知的写法
+    const nonStreamWinnerLoserAware =
+      peekDeferredStreamingFinalization(session)?.billHedgeLosers === true;
     if (!provider) {
       void abortReplayOwnership(session, "non_stream_missing_provider");
       discardBeforeResponseBodySnapshot(session);
@@ -2901,6 +3008,7 @@ export class ProxyResponseHandler {
         const runStatsTask = async () => {
           try {
             const responseText = await readResponseTextWithTaskActivity(responseForStats, taskId);
+            markResponseCompletedAt(session);
 
             const sessionWithCleanup = session as typeof session & {
               clearResponseTimeout?: () => void;
@@ -3023,17 +3131,19 @@ export class ProxyResponseHandler {
               false, // Gemini 非流式透传
               scheduleCommittedSideEffects
             );
+            const finalizedCosts = takeFinalizedRequestCosts(session);
             emitProxyMetrics(session, {
               statusCode: statusCode,
               durationMs: duration,
               usageMetrics: finalizedUsage,
-              costUsd: undefined,
+              costUsd: finalizedCosts.rawCostUsd,
             });
             emitProxyLangfuseTrace(session, {
               responseHeaders: response.headers,
               responseText,
               usageMetrics: finalizedUsage,
-              costUsd: undefined,
+              costUsd: finalizedCosts.rawCostUsd,
+              costBreakdown: finalizedCosts.costBreakdown,
               statusCode,
               durationMs: duration,
               isStreaming: false,
@@ -3194,6 +3304,7 @@ export class ProxyResponseHandler {
         try {
           const responseForTransform = response.clone();
           const responseText = await responseForTransform.text();
+          markResponseCompletedAt(session);
           const responseData = JSON.parse(responseText) as GeminiResponse;
 
           const transformed = GeminiAdapter.transformResponse(responseData, false);
@@ -3368,6 +3479,7 @@ export class ProxyResponseHandler {
 
         // ⭐ 非流式：读取完整响应体（会等待所有数据下载完成）
         const responseText = await readResponseTextWithTaskActivity(responseForLog, taskId);
+        markResponseCompletedAt(session);
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
 
         // ⭐ 响应体读取完成：清除响应超时定时器
@@ -3501,16 +3613,15 @@ export class ProxyResponseHandler {
             messageContext.id,
             session,
             billableUsageMetrics,
-            billing
+            billing,
+            nonStreamWinnerLoserAware
           );
-          if (costUpdateResult.longContextPricingApplied) {
-            ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
-          }
+          ensureDynamicPricingAudit(session, costUpdateResult);
 
           // 追踪消费到 Redis（用于限流）
           await trackCostToRedis(session, billableUsageMetrics, billing, {
             resolvedPricing: costUpdateResult.resolvedPricing,
-            longContextPricing: costUpdateResult.longContextPricing,
+            dynamicPricing: costUpdateResult.dynamicPricing,
           });
         }
 
@@ -3524,9 +3635,12 @@ export class ProxyResponseHandler {
               const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
               if (resolvedPricing) {
                 ensurePricingResolutionSpecialSetting(session, resolvedPricing);
-                const longContextPricing =
-                  matchLongContextPricing(billableUsageMetrics, resolvedPricing.priceData)
-                    ?.pricing ?? null;
+                const dynamicPricing = await resolveDynamicPricing(
+                  session,
+                  billableUsageMetrics,
+                  resolvedPricing,
+                  { priorityServiceTierApplied }
+                );
                 const cost = calculateRequestCost(
                   billableUsageMetrics,
                   resolvedPricing.priceData,
@@ -3534,11 +3648,11 @@ export class ProxyResponseHandler {
                     provider.costMultiplier,
                     session.getContext1mApplied(),
                     priorityServiceTierApplied,
-                    longContextPricing,
+                    dynamicPricing,
                     session.getGroupCostMultiplier()
                   )
                 );
-                if (cost.gt(0)) {
+                if (isBillableCost(cost, dynamicPricing, billableUsageMetrics)) {
                   costUsdStr = cost.toString();
                 }
                 // Raw cost without multiplier for Langfuse
@@ -3550,10 +3664,10 @@ export class ProxyResponseHandler {
                       1.0,
                       session.getContext1mApplied(),
                       priorityServiceTierApplied,
-                      longContextPricing
+                      dynamicPricing
                     )
                   );
-                  if (rawCost.gt(0)) {
+                  if (isBillableCost(rawCost, dynamicPricing, billableUsageMetrics)) {
                     rawCostUsdStr = rawCost.toString();
                   }
                 } else {
@@ -3567,7 +3681,8 @@ export class ProxyResponseHandler {
                     {
                       context1mApplied: session.getContext1mApplied(),
                       priorityServiceTierApplied,
-                      longContextPricing,
+                      longContextPricing: dynamicPricing.longContextPricing,
+                      timeBasedPricing: dynamicPricing.timeBasedPricing,
                     }
                   );
                 } catch {
@@ -4250,6 +4365,7 @@ export class ProxyResponseHandler {
           };
 
           const flushAndJoin = (): string => {
+            markResponseCompletedAt(session);
             return flushAndSnapshot().text;
           };
 
@@ -4305,6 +4421,7 @@ export class ProxyResponseHandler {
 
           try {
             const pumpCompletion = await passthroughPump.completion;
+            markResponseCompletedAt(session);
             await passthroughPump.teardown;
             streamEndedNormally = pumpCompletion.streamEndedNormally;
             pumpClientAborted = pumpCompletion.clientAborted;
@@ -4370,13 +4487,15 @@ export class ProxyResponseHandler {
               finalized.errorMessage ?? undefined,
               finalized.providerIdForPersistence ?? undefined,
               true, // Gemini 流式透传(NDJSON 无 data:/event: 前缀,必须显式告知)
-              () => scheduleCommitSideEffects(latestCommitSideEffects)
+              () => scheduleCommitSideEffects(latestCommitSideEffects),
+              { billHedgeLosers: finalized.billHedgeLosers }
             );
+            const finalizedCosts = takeFinalizedRequestCosts(session);
             emitProxyMetrics(session, {
               statusCode: finalized.effectiveStatusCode,
               durationMs: duration,
               usageMetrics: finalizedUsage,
-              costUsd: undefined,
+              costUsd: finalizedCosts.rawCostUsd,
             });
             const langfuseSpoolForTrace = langfuseBodySpool;
             langfuseBodySpool = null;
@@ -4384,7 +4503,8 @@ export class ProxyResponseHandler {
               responseHeaders: response.headers,
               responseText: allContent,
               usageMetrics: finalizedUsage,
-              costUsd: undefined,
+              costUsd: finalizedCosts.rawCostUsd,
+              costBreakdown: finalizedCosts.costBreakdown,
               statusCode: finalized.effectiveStatusCode,
               durationMs: duration,
               isStreaming: true,
@@ -4448,7 +4568,7 @@ export class ProxyResponseHandler {
               latestCommitSideEffects = finalized.commitSideEffects;
               latestFinalizeAttemptResources = finalized.finalizeAttemptResources;
 
-              await finalizeRequestStats(
+              const fallbackUsage = await finalizeRequestStats(
                 session,
                 allContent,
                 finalized.effectiveStatusCode,
@@ -4456,8 +4576,25 @@ export class ProxyResponseHandler {
                 finalized.errorMessage ?? undefined,
                 finalized.providerIdForPersistence ?? undefined,
                 true, // 流式透传错误兜底也是流式上下文
-                () => scheduleCommitSideEffects(latestCommitSideEffects)
+                () => scheduleCommitSideEffects(latestCommitSideEffects),
+                { billHedgeLosers: finalized.billHedgeLosers }
               );
+              // 中断但已计费的流同样上报 Langfuse（含原始费用与分类明细）
+              const fallbackCosts = takeFinalizedRequestCosts(session);
+              const fallbackSpool = langfuseBodySpool;
+              langfuseBodySpool = null;
+              emitProxyLangfuseTrace(session, {
+                responseHeaders: response.headers,
+                responseText: allContent,
+                usageMetrics: fallbackUsage,
+                costUsd: fallbackCosts.rawCostUsd,
+                costBreakdown: fallbackCosts.costBreakdown,
+                statusCode: finalized.effectiveStatusCode,
+                durationMs: duration,
+                isStreaming: true,
+                errorMessage: finalized.errorMessage ?? undefined,
+                responseBodySpool: fallbackSpool,
+              });
             } catch (finalizeError) {
               const fallbackStatusCode =
                 statusCode >= 400
@@ -4912,6 +5049,7 @@ export class ProxyResponseHandler {
     // 静默一直等到 60s drain 总上限。
 
     const flushAndJoin = (): string => {
+      markResponseCompletedAt(session);
       if (clientDetachHandled) {
         const metering = clientAbortMeter?.finish();
         lastStreamTextSnapshot = {
@@ -5168,15 +5306,13 @@ export class ProxyResponseHandler {
             finalized.billHedgeLosers
           )
         );
-        if (costUpdateResult.longContextPricingApplied) {
-          ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
-        }
+        ensureDynamicPricingAudit(session, costUpdateResult);
 
         // 追踪消费到 Redis（用于限流）
         await awaitFinalization(
           trackCostToRedis(session, billableUsageForCost, billing, {
             resolvedPricing: costUpdateResult.resolvedPricing,
-            longContextPricing: costUpdateResult.longContextPricing,
+            dynamicPricing: costUpdateResult.dynamicPricing,
           })
         );
 
@@ -5192,9 +5328,12 @@ export class ProxyResponseHandler {
               );
               if (resolvedPricing) {
                 ensurePricingResolutionSpecialSetting(session, resolvedPricing);
-                const longContextPricing =
-                  matchLongContextPricing(billableUsageForCost, resolvedPricing.priceData)
-                    ?.pricing ?? null;
+                const dynamicPricing = await resolveDynamicPricing(
+                  session,
+                  billableUsageForCost,
+                  resolvedPricing,
+                  { priorityServiceTierApplied }
+                );
                 const cost = calculateRequestCost(
                   billableUsageForCost,
                   resolvedPricing.priceData,
@@ -5202,11 +5341,11 @@ export class ProxyResponseHandler {
                     provider.costMultiplier,
                     session.getContext1mApplied(),
                     priorityServiceTierApplied,
-                    longContextPricing,
+                    dynamicPricing,
                     session.getGroupCostMultiplier()
                   )
                 );
-                if (cost.gt(0)) {
+                if (isBillableCost(cost, dynamicPricing, billableUsageForCost)) {
                   costUsdStr = cost.toString();
                 }
                 // Raw cost without multiplier for Langfuse
@@ -5218,10 +5357,10 @@ export class ProxyResponseHandler {
                       1.0,
                       session.getContext1mApplied(),
                       priorityServiceTierApplied,
-                      longContextPricing
+                      dynamicPricing
                     )
                   );
-                  if (rawCost.gt(0)) {
+                  if (isBillableCost(rawCost, dynamicPricing, billableUsageForCost)) {
                     rawCostUsdStr = rawCost.toString();
                   }
                 } else {
@@ -5235,7 +5374,8 @@ export class ProxyResponseHandler {
                     {
                       context1mApplied: session.getContext1mApplied(),
                       priorityServiceTierApplied,
-                      longContextPricing,
+                      longContextPricing: dynamicPricing.longContextPricing,
+                      timeBasedPricing: dynamicPricing.timeBasedPricing,
                     }
                   );
                 } catch {
@@ -6073,12 +6213,44 @@ export function extractUsageMetrics(value: unknown): UsageMetrics | null {
         }
       }
     }
-    if (imageTokens > 0) {
-      result.input_image_tokens = imageTokens;
+    // 明细未覆盖的 prompt token（明细不完整）按文本计，保证 未缓存输入 + 缓存读 = promptTokenCount
+    if (hasValidToken && typeof usage.promptTokenCount === "number") {
+      textTokens += Math.max(usage.promptTokenCount - imageTokens - textTokens, 0);
+    }
+    // promptTokensDetails 覆盖整个 prompt（含缓存命中部分），缓存部分已计入
+    // cache_read_input_tokens，这里按 modality 扣除，避免重复计费与误触发长上下文档位。
+    const cachedTotal =
+      typeof usage.cachedContentTokenCount === "number" ? usage.cachedContentTokenCount : 0;
+    let cachedImageTokens = 0;
+    let cachedTextTokens = 0;
+    if (cachedTotal > 0) {
+      // 优先使用 cacheTokensDetails 的分模态缓存数，但以 cachedContentTokenCount 为准封顶；
+      // 明细缺失或不足的部分先摊到文本、再摊到图片
+      const cacheDetails = usage.cacheTokensDetails as
+        | Array<{ modality?: string; tokenCount?: number }>
+        | undefined;
+      if (Array.isArray(cacheDetails)) {
+        for (const detail of cacheDetails) {
+          if (typeof detail?.tokenCount !== "number" || detail.tokenCount <= 0) continue;
+          if (detail.modality?.toUpperCase() === "IMAGE") cachedImageTokens += detail.tokenCount;
+          else cachedTextTokens += detail.tokenCount;
+        }
+      }
+      cachedImageTokens = Math.min(cachedImageTokens, imageTokens, cachedTotal);
+      cachedTextTokens = Math.min(cachedTextTokens, textTokens, cachedTotal - cachedImageTokens);
+      let remainder = cachedTotal - cachedImageTokens - cachedTextTokens;
+      const extraText = Math.min(remainder, textTokens - cachedTextTokens);
+      cachedTextTokens += extraText;
+      remainder -= extraText;
+      cachedImageTokens += Math.min(remainder, imageTokens - cachedImageTokens);
+    }
+    const uncachedImageTokens = Math.max(imageTokens - cachedImageTokens, 0);
+    if (uncachedImageTokens > 0) {
+      result.input_image_tokens = uncachedImageTokens;
       hasAny = true;
     }
     if (hasValidToken) {
-      result.input_tokens = textTokens;
+      result.input_tokens = Math.max(textTokens - cachedTextTokens, 0);
       hasAny = true;
     }
   }
@@ -6219,6 +6391,58 @@ export function extractUsageMetrics(value: unknown): UsageMetrics | null {
   return hasAny ? result : null;
 }
 
+function isGeminiProviderType(providerType: string | null | undefined): boolean {
+  return providerType === "gemini" || providerType === "gemini-cli";
+}
+
+/**
+ * Gemini usage selection shared by every body shape (JSON object, {response: ...} wrapper,
+ * JSON array element, NDJSON line, SSE event). Native usageMetadata (root, then wrapped
+ * response) wins; compat `usage` is only a fallback when no native record extracts. A relay
+ * that sends both must bill the same regardless of shape.
+ *
+ * The returned metrics are normalized by the format of the selected record, since Gemini
+ * providers are not cache-subset adjusted by provider type: native usageMetadata keeps its
+ * own normalization (promptTokenCount minus cachedContentTokenCount), while OpenAI-shaped
+ * compat usage, whose cached tokens are a subset of the prompt count, gets OpenAI subset
+ * semantics (input = prompt - cached - cache write).
+ */
+function selectGeminiUsage(
+  container: Record<string, unknown>
+): { record: Record<string, unknown>; metrics: UsageMetrics; source: string } | null {
+  const wrapped = isRecord(container.response) ? container.response : null;
+  const candidates: Array<[unknown, string]> = [
+    [container.usageMetadata, "usageMetadata"],
+    [wrapped?.usageMetadata, "response.usageMetadata"],
+    [container.usage, "usage"],
+    [wrapped?.usage, "response.usage"],
+  ];
+  for (const [value, source] of candidates) {
+    if (!isRecord(value)) continue;
+    const metrics = extractUsageMetrics(value);
+    if (!metrics) continue;
+    return {
+      record: value,
+      metrics: isOpenAIShapedCompatUsage(value)
+        ? subtractOpenAICacheSubset(metrics, value, `gemini-compat:${source}`)
+        : metrics,
+      source,
+    };
+  }
+  return null;
+}
+
+/**
+ * OpenAI-shaped compat usage: Chat Completions (prompt_tokens) or Responses
+ * (input_tokens with input_tokens_details), without native Gemini counts. Anthropic-shaped
+ * records (disjoint cache buckets) are not subset-adjusted.
+ */
+function isOpenAIShapedCompatUsage(usage: Record<string, unknown>): boolean {
+  if (typeof usage.promptTokenCount === "number") return false;
+  if (typeof usage.prompt_tokens === "number") return true;
+  return typeof usage.input_tokens === "number" && isRecord(usage.input_tokens_details);
+}
+
 export function parseUsageFromResponseText(
   responseText: string,
   providerType: string | null | undefined
@@ -6228,6 +6452,21 @@ export function parseUsageFromResponseText(
 } {
   let usageRecord: Record<string, unknown> | null = null;
   let usageMetrics: UsageMetrics | null = null;
+
+  // Gemini selection already normalized the metrics by record format; do not re-extract.
+  const applySelectedGeminiUsage = (
+    selected: { record: Record<string, unknown>; metrics: UsageMetrics; source: string },
+    source: string
+  ) => {
+    if (usageMetrics) return;
+    usageRecord = selected.record;
+    usageMetrics = adjustUsageForProviderType(selected.metrics, providerType, selected.record);
+    logger.debug("[ResponseHandler] Parsed usage from response", {
+      source,
+      providerType,
+      usage: usageMetrics,
+    });
+  };
 
   const applyUsageValue = (value: unknown, source: string) => {
     if (usageMetrics) {
@@ -6256,7 +6495,18 @@ export function parseUsageFromResponseText(
   try {
     const parsedValue = JSON.parse(responseText);
 
-    if (parsedValue && typeof parsedValue === "object" && !Array.isArray(parsedValue)) {
+    const isGeminiProvider = isGeminiProviderType(providerType);
+    if (isGeminiProvider && isRecord(parsedValue)) {
+      const selected = selectGeminiUsage(parsedValue);
+      if (selected) applySelectedGeminiUsage(selected, `json.root.${selected.source}`);
+    }
+
+    if (
+      !usageMetrics &&
+      parsedValue &&
+      typeof parsedValue === "object" &&
+      !Array.isArray(parsedValue)
+    ) {
       const parsed = parsedValue as Record<string, unknown>;
 
       // Standard usage fields
@@ -6282,6 +6532,26 @@ export function parseUsageFromResponseText(
       }
     }
 
+    // Gemini streamGenerateContent 也可能以 JSON 数组返回：usageMetadata 是累计值，
+    // 取最后一个带有效 usageMetadata 的元素（含 {response: {...}} 包裹）。
+    // Gemini 供应商与 NDJSON 路径同一取值规则：每个元素优先 usageMetadata，否则 usage
+    // （同样识别 response 包裹），从后往前取第一个有效记录；不让首个累计快照抢先。
+    if (!usageMetrics && Array.isArray(parsedValue)) {
+      for (let index = parsedValue.length - 1; index >= 0 && !usageMetrics; index -= 1) {
+        const item = parsedValue[index];
+        if (!isRecord(item)) continue;
+        if (isGeminiProvider) {
+          const selected = selectGeminiUsage(item);
+          if (selected) applySelectedGeminiUsage(selected, `json.array.${selected.source}`);
+          continue;
+        }
+        const payload = isRecord(item.response) ? item.response : item;
+        if (isRecord(payload.usageMetadata)) {
+          applyUsageValue(payload.usageMetadata, "json.array.usageMetadata");
+        }
+      }
+    }
+
     if (!usageMetrics && Array.isArray(parsedValue)) {
       for (const item of parsedValue) {
         if (!item || typeof item !== "object") {
@@ -6303,24 +6573,17 @@ export function parseUsageFromResponseText(
   // Native Gemini passthrough may be NDJSON: the whole body is not one JSON value,
   // while each line is an independent response chunk. Usage is cumulative, so the
   // last valid usageMetadata/usage object is authoritative.
-  if (!usageMetrics && (providerType === "gemini" || providerType === "gemini-cli")) {
+  if (!usageMetrics && isGeminiProviderType(providerType)) {
     let lastGeminiUsageRecord: Record<string, unknown> | null = null;
     let lastGeminiUsageMetrics: UsageMetrics | null = null;
     for (const candidate of extractJsonChunks(responseText)) {
       try {
         const parsed = JSON.parse(candidate) as unknown;
         if (!isRecord(parsed)) continue;
-        const payload = isRecord(parsed.response) ? parsed.response : parsed;
-        const usageValue = isRecord(payload.usageMetadata)
-          ? payload.usageMetadata
-          : isRecord(payload.usage)
-            ? payload.usage
-            : null;
-        if (!usageValue) continue;
-        const extracted = extractUsageMetrics(usageValue);
-        if (!extracted) continue;
-        lastGeminiUsageRecord = usageValue;
-        lastGeminiUsageMetrics = extracted;
+        const selected = selectGeminiUsage(parsed);
+        if (!selected) continue;
+        lastGeminiUsageRecord = selected.record;
+        lastGeminiUsageMetrics = selected.metrics;
       } catch {
         // malformed line 不影响后续独立 NDJSON chunk 的 usage 提取。
       }
@@ -6427,7 +6690,14 @@ export function parseUsageFromResponseText(
       // 注意：Gemini SSE 流中，usageMetadata 在每个事件中都可能存在，
       // 但只有最后一个事件包含完整的 token 计数（candidatesTokenCount、thoughtsTokenCount 等）
       // 因此需要持续更新，使用最后一个有效值
-      if (!messageStartUsage && !messageDeltaUsage) {
+      if (!messageStartUsage && !messageDeltaUsage && isGeminiProviderType(providerType)) {
+        // Gemini 供应商：与 JSON/NDJSON 同一选择规则（原生 usageMetadata 优先），last-wins
+        const selected = selectGeminiUsage(data);
+        if (selected) {
+          lastGeminiUsage = selected.metrics;
+          lastGeminiUsageRecord = selected.record;
+        }
+      } else if (!messageStartUsage && !messageDeltaUsage) {
         // Standard usage fields (data.usage) - 仍使用 first-wins 策略
         applyUsageValue(data.usage, `sse.${event.event}.usage`);
 
@@ -6505,7 +6775,15 @@ function adjustUsageForProviderType(
   if (!providerType || !PROVIDERS_WITH_CACHE_SUBSET_USAGE.has(providerType)) {
     return usage;
   }
+  return subtractOpenAICacheSubset(usage, rawUsage, providerType);
+}
 
+/** OpenAI semantics: cached and cache-write tokens are subsets of input; remove them. */
+function subtractOpenAICacheSubset(
+  usage: UsageMetrics,
+  rawUsage: Record<string, unknown> | null,
+  providerType: string
+): UsageMetrics {
   const inputTokens = usage.input_tokens;
   if (typeof inputTokens !== "number") {
     return usage;
@@ -6554,13 +6832,21 @@ export function applySwapCacheTtlBilling(usage: UsageMetrics, swap: boolean | un
 function normalizeUsageWithSwap(
   usageMetrics: UsageMetrics,
   session: ProxySession,
-  swapCacheTtlBilling?: boolean
+  swapCacheTtlBilling?: boolean,
+  /**
+   * Session-level TTL to fall back on when the response carries none. Undefined reads the
+   * session's current value; a hedge loser passes the TTL snapshotted before the winner's
+   * session was synced onto the shared session (null is a valid snapshot value).
+   */
+  sessionCacheTtl?: CacheTtlResolved | null
 ): UsageMetrics {
   // Clone before mutating to prevent caller side-effects and double-swap risks
   const swapped = { ...usageMetrics };
   applySwapCacheTtlBilling(swapped, swapCacheTtlBilling);
 
-  let resolvedCacheTtl = swapped.cache_ttl ?? session.getCacheTtlResolved?.() ?? null;
+  const fallbackCacheTtl =
+    sessionCacheTtl !== undefined ? sessionCacheTtl : (session.getCacheTtlResolved?.() ?? null);
+  let resolvedCacheTtl = swapped.cache_ttl ?? fallbackCacheTtl;
 
   // When the upstream response had no cache_ttl，we fell through to the session-level
   // getCacheTtlResolved() fallback which reflects the *original* (un-swapped) value.
@@ -6601,8 +6887,9 @@ async function updateRequestCostFromUsage(
 ): Promise<{
   costUsd: string | null;
   resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>> | null;
-  longContextPricing: ResolvedLongContextPricing | null;
-  longContextPricingApplied: boolean;
+  dynamicPricing: DynamicPricing | null;
+  /** 价格本身可计费、但供应商 / 分组倍率为 0 使实收为 0（不记账，但记录命中的动态定价规则） */
+  pricedAtZeroMultiplier?: boolean;
 }> {
   const {
     provider,
@@ -6618,8 +6905,7 @@ async function updateRequestCostFromUsage(
     return {
       costUsd: null,
       resolvedPricing: null,
-      longContextPricing: null,
-      longContextPricingApplied: false,
+      dynamicPricing: null,
     };
   }
 
@@ -6627,8 +6913,7 @@ async function updateRequestCostFromUsage(
     return {
       costUsd: null,
       resolvedPricing: null,
-      longContextPricing: null,
-      longContextPricingApplied: false,
+      dynamicPricing: null,
     };
   }
 
@@ -6640,8 +6925,7 @@ async function updateRequestCostFromUsage(
     return {
       costUsd: null,
       resolvedPricing: null,
-      longContextPricing: null,
-      longContextPricingApplied: false,
+      dynamicPricing: null,
     };
   }
 
@@ -6659,13 +6943,13 @@ async function updateRequestCostFromUsage(
       return {
         costUsd: null,
         resolvedPricing: null,
-        longContextPricing: null,
-        longContextPricingApplied: false,
+        dynamicPricing: null,
       };
     }
 
-    const longContextPricing =
-      matchLongContextPricing(usage, resolvedPricing.priceData)?.pricing ?? null;
+    const dynamicPricing = await resolveDynamicPricing(session, usage, resolvedPricing, {
+      priorityServiceTierApplied,
+    });
     const cost = calculateRequestCost(
       usage,
       resolvedPricing.priceData,
@@ -6673,7 +6957,7 @@ async function updateRequestCostFromUsage(
         costMultiplier,
         context1mApplied,
         priorityServiceTierApplied,
-        longContextPricing,
+        dynamicPricing,
         groupCostMultiplier
       )
     );
@@ -6684,12 +6968,16 @@ async function updateRequestCostFromUsage(
       const breakdown = calculateRequestCostBreakdown(usage, resolvedPricing.priceData, {
         context1mApplied,
         priorityServiceTierApplied,
-        longContextPricing,
+        longContextPricing: dynamicPricing.longContextPricing,
+        timeBasedPricing: dynamicPricing.timeBasedPricing,
       });
-      const baseTotal = new Decimal(breakdown.input)
-        .plus(breakdown.output)
-        .plus(breakdown.cache_creation)
-        .plus(breakdown.cache_read);
+      // base_total 与实收费用同源：按未取整的 Decimal 计费桶求和后统一取整，
+      // 而不是把各分类取整后的数字再相加
+      const baseTotal = calculateRequestCost(
+        usage,
+        resolvedPricing.priceData,
+        buildCostCalculationOptions(1, context1mApplied, priorityServiceTierApplied, dynamicPricing)
+      );
       // Use the same sanitization rules as calculateRequestCost so that
       // total === base_total * provider_multiplier * group_multiplier
       // holds even when the caller passes NaN / Infinity / negative values.
@@ -6720,7 +7008,7 @@ async function updateRequestCostFromUsage(
       usage,
     });
 
-    if (cost.gt(0)) {
+    if (isBillableCost(cost, dynamicPricing, usage)) {
       if (winnerLoserAware) {
         await updateMessageRequestWinnerCost(messageId, cost, storedBreakdown);
       } else {
@@ -6729,8 +7017,7 @@ async function updateRequestCostFromUsage(
       return {
         costUsd: cost.toString(),
         resolvedPricing,
-        longContextPricing,
-        longContextPricingApplied: longContextPricing != null,
+        dynamicPricing,
       };
     } else {
       logger.warn("[CostCalculation] Calculated cost is zero or negative", {
@@ -6744,11 +7031,17 @@ async function updateRequestCostFromUsage(
         },
       });
     }
+    // 实收为 0 是否只因倍率为 0：按倍率 1 重算的原价可计费时，仍记录命中的动态定价规则
+    const rawCost = calculateRequestCost(
+      usage,
+      resolvedPricing.priceData,
+      buildCostCalculationOptions(1, context1mApplied, priorityServiceTierApplied, dynamicPricing)
+    );
     return {
       costUsd: null,
       resolvedPricing,
-      longContextPricing,
-      longContextPricingApplied: longContextPricing != null,
+      dynamicPricing,
+      pricedAtZeroMultiplier: rawCost.gt(0) && isBillableCost(rawCost, dynamicPricing, usage),
     };
   } catch (error) {
     logger.error("[CostCalculation] Failed to update request cost, skipping billing", {
@@ -6758,8 +7051,7 @@ async function updateRequestCostFromUsage(
     return {
       costUsd: null,
       resolvedPricing: null,
-      longContextPricing: null,
-      longContextPricingApplied: false,
+      dynamicPricing: null,
     };
   }
 }
@@ -6880,13 +7172,11 @@ export async function settleEdgeStreamCompletion(
     billing,
     finalized.billHedgeLosers
   );
-  if (costUpdateResult.longContextPricingApplied) {
-    ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
-  }
+  ensureDynamicPricingAudit(session, costUpdateResult);
 
   await trackCostToRedis(session, billableUsageForCost, billing, {
     resolvedPricing: costUpdateResult.resolvedPricing,
-    longContextPricing: costUpdateResult.longContextPricing,
+    dynamicPricing: costUpdateResult.dynamicPricing,
   });
 
   const { costUsdStr, rawCostUsdStr, costBreakdown } = await computeSessionAndRawCost(
@@ -7147,12 +7437,10 @@ export async function settleEdgeNonStreamCompletion(
       billableUsageMetrics,
       billing
     );
-    if (costUpdateResult.longContextPricingApplied) {
-      ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
-    }
+    ensureDynamicPricingAudit(session, costUpdateResult);
     await trackCostToRedis(session, billableUsageMetrics, billing, {
       resolvedPricing: costUpdateResult.resolvedPricing,
-      longContextPricing: costUpdateResult.longContextPricing,
+      dynamicPricing: costUpdateResult.dynamicPricing,
     });
   }
 
@@ -7316,8 +7604,9 @@ async function computeSessionAndRawCost(
     const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
     if (!resolvedPricing) return { costUsdStr, rawCostUsdStr, costBreakdown };
     ensurePricingResolutionSpecialSetting(session, resolvedPricing);
-    const longContextPricing =
-      matchLongContextPricing(billableUsage, resolvedPricing.priceData)?.pricing ?? null;
+    const dynamicPricing = await resolveDynamicPricing(session, billableUsage, resolvedPricing, {
+      priorityServiceTierApplied,
+    });
     const cost = calculateRequestCost(
       billableUsage,
       resolvedPricing.priceData,
@@ -7325,11 +7614,11 @@ async function computeSessionAndRawCost(
         provider.costMultiplier,
         session.getContext1mApplied(),
         priorityServiceTierApplied,
-        longContextPricing,
+        dynamicPricing,
         session.getGroupCostMultiplier()
       )
     );
-    if (cost.gt(0)) {
+    if (isBillableCost(cost, dynamicPricing, billableUsage)) {
       costUsdStr = cost.toString();
     }
     if (provider.costMultiplier !== 1 || session.getGroupCostMultiplier() !== 1) {
@@ -7340,10 +7629,10 @@ async function computeSessionAndRawCost(
           1.0,
           session.getContext1mApplied(),
           priorityServiceTierApplied,
-          longContextPricing
+          dynamicPricing
         )
       );
-      if (rawCost.gt(0)) {
+      if (isBillableCost(rawCost, dynamicPricing, billableUsage)) {
         rawCostUsdStr = rawCost.toString();
       }
     } else {
@@ -7353,7 +7642,8 @@ async function computeSessionAndRawCost(
       costBreakdown = calculateRequestCostBreakdown(billableUsage, resolvedPricing.priceData, {
         context1mApplied: session.getContext1mApplied(),
         priorityServiceTierApplied,
-        longContextPricing,
+        longContextPricing: dynamicPricing.longContextPricing,
+        timeBasedPricing: dynamicPricing.timeBasedPricing,
       });
     } catch {
       /* non-critical */
@@ -7404,7 +7694,11 @@ export async function finalizeHedgeLoserBilling(params: {
     requestedServiceTier: string | null;
     context1mApplied: boolean;
     groupCostMultiplier: number;
+    /** Loser provider's resolved cache TTL; the shared session holds the winner's after sync. */
+    cacheTtlResolved: CacheTtlResolved | null;
   };
+  /** 落败尝试的完成时刻（epoch ms），用于匹配分时窗口；缺省为计费时的当前时间 */
+  completedAtMs?: number;
 }): Promise<string | null> {
   const {
     messageRequestId,
@@ -7417,6 +7711,7 @@ export async function finalizeHedgeLoserBilling(params: {
     drainComplete,
     requireUsage = false,
     billingContext,
+    completedAtMs,
   } = params;
 
   try {
@@ -7430,7 +7725,8 @@ export async function finalizeHedgeLoserBilling(params: {
       usageForCost = normalizeUsageWithSwap(
         usageForCost,
         loserSession,
-        provider.swapCacheTtlBilling
+        provider.swapCacheTtlBilling,
+        billingContext ? billingContext.cacheTtlResolved : undefined
       );
     }
 
@@ -7450,7 +7746,13 @@ export async function finalizeHedgeLoserBilling(params: {
       provider,
       usageForCost,
       upstreamStatusCode,
-      allContent
+      allContent,
+      billingContext
+        ? {
+            originalModel: billingContext.originalModel,
+            redirectedModel: billingContext.redirectedModel,
+          }
+        : undefined
     );
     if (!billableUsage) {
       return null;
@@ -7488,8 +7790,18 @@ export async function finalizeHedgeLoserBilling(params: {
     const groupCostMultiplier =
       billingContext?.groupCostMultiplier ?? loserSession.getGroupCostMultiplier();
 
-    const longContextPricing =
-      matchLongContextPricing(billableUsage, resolvedPricing.priceData)?.pricing ?? null;
+    // 落败尝试可能与胜者共用 session 对象：隔离计费时刻与会话缓存，不改写 session 粘性档位
+    const dynamicPricing = await resolveDynamicPricing(
+      loserSession,
+      billableUsage,
+      resolvedPricing,
+      {
+        hedgeLoser: true,
+        priorityServiceTierApplied,
+        messageRequestId,
+        ...(completedAtMs != null ? { completedAt: new Date(completedAtMs) } : {}),
+      }
+    );
     const cost = calculateRequestCost(
       billableUsage,
       resolvedPricing.priceData,
@@ -7497,12 +7809,32 @@ export async function finalizeHedgeLoserBilling(params: {
         costMultiplier,
         context1mApplied,
         priorityServiceTierApplied,
-        longContextPricing,
+        dynamicPricing,
         groupCostMultiplier
       )
     );
 
-    if (!cost.gt(0)) {
+    if (!isBillableCost(cost, dynamicPricing, billableUsage)) {
+      // 价格本身可计费、只因供应商 / 分组倍率为 0 而免收：记录 0 费用的落败者条目与命中的
+      // 动态定价规则（与胜者一致），不计入限流花费
+      const rawCost = calculateRequestCost(
+        billableUsage,
+        resolvedPricing.priceData,
+        buildCostCalculationOptions(1, context1mApplied, priorityServiceTierApplied, dynamicPricing)
+      );
+      if (rawCost.gt(0) && isBillableCost(rawCost, dynamicPricing, billableUsage)) {
+        await addMessageRequestHedgeLoserCost(messageRequestId, cost, {
+          providerId: provider.id,
+          providerName: provider.name,
+          attemptNumber,
+          costUsd: cost.toString(),
+          inputTokens: billableUsage.input_tokens,
+          outputTokens: billableUsage.output_tokens,
+          cacheCreationInputTokens: billableUsage.cache_creation_input_tokens,
+          cacheReadInputTokens: billableUsage.cache_read_input_tokens,
+          ...buildHedgeLoserDynamicPricingAudit(dynamicPricing),
+        });
+      }
       return null;
     }
 
@@ -7515,6 +7847,7 @@ export async function finalizeHedgeLoserBilling(params: {
       outputTokens: billableUsage.output_tokens,
       cacheCreationInputTokens: billableUsage.cache_creation_input_tokens,
       cacheReadInputTokens: billableUsage.cache_read_input_tokens,
+      ...buildHedgeLoserDynamicPricingAudit(dynamicPricing),
     };
 
     await addMessageRequestHedgeLoserCost(messageRequestId, cost, loserEntry);
@@ -7531,7 +7864,7 @@ export async function finalizeHedgeLoserBilling(params: {
         priorityServiceTierApplied,
         groupCostMultiplier,
       },
-      { resolvedPricing, longContextPricing },
+      { resolvedPricing, dynamicPricing },
       {
         eventId: `${messageRequestId}:hedge-loser:${provider.id}:${attemptNumber}`,
         createdAtMs: messageRequestCreatedAtMs,
@@ -7567,6 +7900,26 @@ export async function finalizeHedgeLoserBilling(params: {
  *                   未命中推断规则时回退为 502）
  * @param errorMessage - 可选的内部错误原因（用于把假 200/解析失败等信息写入 DB 与监控）
  */
+export interface FinalizeRequestStatsOptions {
+  /** 调用方已消费 deferred meta 时显式传入，决定胜者费用是否按“含落败者累加”写入 */
+  billHedgeLosers?: boolean;
+}
+
+const finalizedCostsBySession = new WeakMap<
+  ProxySession,
+  { rawCostUsd: string | undefined; costBreakdown: CostBreakdown | undefined }
+>();
+
+/** 取出 finalizeRequestStats 计算的原始费用（供 Langfuse 使用），取后即清除 */
+export function takeFinalizedRequestCosts(session: ProxySession): {
+  rawCostUsd: string | undefined;
+  costBreakdown: CostBreakdown | undefined;
+} {
+  const costs = finalizedCostsBySession.get(session);
+  finalizedCostsBySession.delete(session);
+  return costs ?? { rawCostUsd: undefined, costBreakdown: undefined };
+}
+
 export async function finalizeRequestStats(
   session: ProxySession,
   responseText: string,
@@ -7581,7 +7934,8 @@ export async function finalizeRequestStats(
    * - 如果不传则回退为 isSSEText 嗅探(仅兼容保留)
    */
   isStreaming?: boolean,
-  onCommitted?: () => void | Promise<void>
+  onCommitted?: () => void | Promise<void>,
+  options: FinalizeRequestStatsOptions = {}
 ): Promise<UsageMetrics | null> {
   const { messageContext, provider } = session;
   if (!provider || !messageContext) {
@@ -7594,7 +7948,9 @@ export async function finalizeRequestStats(
   // finalizeStream. Peek the deferred meta (without consuming it — commitWinner already did
   // the binding/chain) so the winner cost write uses the loser-sum-aware mode and does not
   // clobber concurrently-billed loser increments.
-  const winnerLoserAware = peekDeferredStreamingFinalization(session)?.billHedgeLosers === true;
+  // Gemini 透传在调用前已消费 deferred meta，此时由调用方显式传入 billHedgeLosers。
+  const winnerLoserAware =
+    options.billHedgeLosers ?? peekDeferredStreamingFinalization(session)?.billHedgeLosers === true;
   const { usageMetrics } = parseUsageFromResponseText(responseText, provider.providerType);
   const actualServiceTier = parseServiceTierFromResponseText(responseText);
   const codexPriorityBillingDecision = await resolveCodexPriorityBillingDecision(
@@ -7627,16 +7983,27 @@ export async function finalizeRequestStats(
       if (costUpdateResult.resolvedPricing) {
         ensurePricingResolutionSpecialSetting(session, costUpdateResult.resolvedPricing);
       }
-      if (costUpdateResult.longContextPricingApplied) {
-        ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
-      }
+      ensureDynamicPricingAudit(session, costUpdateResult);
 
       await trackCostToRedis(session, billablePerRequestUsage, billing, {
         resolvedPricing: costUpdateResult.resolvedPricing,
-        longContextPricing: costUpdateResult.longContextPricing,
+        dynamicPricing: costUpdateResult.dynamicPricing,
       });
       perRequestCostUsd = costUpdateResult.costUsd ?? undefined;
     }
+
+    // 按次计费也要给 Langfuse / 指标提供原始费用（与落库共用同一份动态定价决策）
+    const perRequestCosts = await computeSessionAndRawCost(
+      session,
+      provider,
+      billablePerRequestUsage,
+      priorityServiceTierApplied,
+      resolvedIsStream ? "stream" : "non-stream"
+    );
+    finalizedCostsBySession.set(session, {
+      rawCostUsd: perRequestCosts.rawCostUsdStr,
+      costBreakdown: perRequestCosts.costBreakdown,
+    });
 
     if (
       session.sessionId &&
@@ -7683,7 +8050,7 @@ export async function finalizeRequestStats(
       statusCode,
       durationMs: duration,
       usageMetrics: billablePerRequestUsage,
-      costUsd: perRequestCostUsd,
+      costUsd: perRequestCosts.rawCostUsdStr,
     });
     return null;
   }
@@ -7696,7 +8063,14 @@ export async function finalizeRequestStats(
     session,
     provider.swapCacheTtlBilling
   );
-  const billableNormalizedUsage = !isNonBillingUsageEndpoint(session) ? normalizedUsage : null;
+  // 与普通流式/非流式路径相同的计费闸门：非 2xx、假 200、非计费端点不计费
+  const billableNormalizedUsage = await resolveBillableUsageMetricsForCost(
+    session,
+    provider,
+    normalizedUsage,
+    statusCode,
+    responseText
+  );
 
   // 非计费端点（count_tokens / compact）不得触发 Codex 1M 上下文开关，
   // 否则会影响同 session 后续真实请求的账单口径。
@@ -7705,56 +8079,43 @@ export async function finalizeRequestStats(
   }
 
   const billing = sessionBillingInputs(session, provider, priorityServiceTierApplied);
-  const costUpdateResult = await updateRequestCostFromUsage(
-    messageContext.id,
-    session,
-    normalizedUsage,
-    billing,
-    winnerLoserAware
-  );
-  if (costUpdateResult.longContextPricingApplied) {
-    ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
+  let costUpdateResult: Awaited<ReturnType<typeof updateRequestCostFromUsage>> = {
+    costUsd: null,
+    resolvedPricing: null,
+    dynamicPricing: null,
+  };
+  if (billableNormalizedUsage) {
+    costUpdateResult = await updateRequestCostFromUsage(
+      messageContext.id,
+      session,
+      billableNormalizedUsage,
+      billing,
+      winnerLoserAware
+    );
+    ensureDynamicPricingAudit(session, costUpdateResult);
+
+    // 5. 追踪消费到 Redis（用于限流）
+    await trackCostToRedis(session, billableNormalizedUsage, billing, {
+      resolvedPricing: costUpdateResult.resolvedPricing,
+      dynamicPricing: costUpdateResult.dynamicPricing,
+    });
   }
 
-  // 5. 追踪消费到 Redis（用于限流）
-  await trackCostToRedis(session, normalizedUsage, billing, {
-    resolvedPricing: costUpdateResult.resolvedPricing,
-    longContextPricing: costUpdateResult.longContextPricing,
+  // 6. 会话费用与 Langfuse 原始费用（与落库共用同一份动态定价决策）
+  const sessionCosts = await computeSessionAndRawCost(
+    session,
+    provider,
+    billableNormalizedUsage,
+    priorityServiceTierApplied,
+    resolvedIsStream ? "stream" : "non-stream"
+  );
+  finalizedCostsBySession.set(session, {
+    rawCostUsd: sessionCosts.rawCostUsdStr,
+    costBreakdown: sessionCosts.costBreakdown,
   });
 
-  // 6. 更新 session usage
   if (session.sessionId) {
-    let costUsdStr: string | undefined;
-    try {
-      if (billableNormalizedUsage && session.request.model) {
-        const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
-        if (resolvedPricing) {
-          ensurePricingResolutionSpecialSetting(session, resolvedPricing);
-          const longContextPricing =
-            matchLongContextPricing(billableNormalizedUsage, resolvedPricing.priceData)?.pricing ??
-            null;
-          const cost = calculateRequestCost(
-            billableNormalizedUsage,
-            resolvedPricing.priceData,
-            buildCostCalculationOptions(
-              provider.costMultiplier,
-              session.getContext1mApplied(),
-              priorityServiceTierApplied,
-              longContextPricing,
-              session.getGroupCostMultiplier()
-            )
-          );
-          if (cost.gt(0)) {
-            costUsdStr = cost.toString();
-          }
-        }
-      }
-    } catch (error) {
-      logger.error("[ResponseHandler] Failed to calculate session cost (finalize), skipping", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-
+    const costUsdStr = sessionCosts.costUsdStr;
     if (session.shouldTrackSessionObservability()) {
       void SessionManager.updateSessionUsage(session.sessionId, {
         inputTokens: normalizedUsage.input_tokens,
@@ -7814,7 +8175,8 @@ export async function finalizeRequestStats(
     statusCode,
     durationMs: duration,
     usageMetrics: billableNormalizedUsage ?? normalizedUsage,
-    costUsd: costUpdateResult.costUsd,
+    // 与其他路径一致：指标记录原始费用（不含供应商/分组倍率）
+    costUsd: sessionCosts.rawCostUsdStr,
   });
   return normalizedUsage;
 }
@@ -7860,7 +8222,7 @@ async function trackCostToRedis(
   billing: BillingComputeInputs,
   pricingOverrides?: {
     resolvedPricing?: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>> | null;
-    longContextPricing?: ResolvedLongContextPricing | null;
+    dynamicPricing?: DynamicPricing | null;
   },
   eventContext?: CostTrackingEventContext
 ): Promise<void> {
@@ -7889,10 +8251,11 @@ async function trackCostToRedis(
     if (!resolvedPricing) return;
 
     ensurePricingResolutionSpecialSetting(session, resolvedPricing);
-    const longContextPricing =
-      pricingOverrides?.longContextPricing === undefined
-        ? (matchLongContextPricing(usage, resolvedPricing.priceData)?.pricing ?? null)
-        : pricingOverrides.longContextPricing;
+    const dynamicPricing =
+      pricingOverrides?.dynamicPricing ??
+      (await resolveDynamicPricing(session, usage, resolvedPricing, {
+        priorityServiceTierApplied,
+      }));
 
     const cost = calculateRequestCost(
       usage,
@@ -7901,7 +8264,7 @@ async function trackCostToRedis(
         billing.costMultiplier,
         billing.context1mApplied,
         priorityServiceTierApplied,
-        longContextPricing,
+        dynamicPricing,
         billing.groupCostMultiplier
       )
     );

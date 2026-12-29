@@ -5,6 +5,7 @@ package capture
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"github.com/ding113/claude-code-hub/edge/internal/contract"
@@ -119,7 +120,7 @@ func compactUsage(value interface{}) (*ojson.Value, bool) {
 		}
 	}
 
-	for _, field := range []string{"candidatesTokensDetails", "promptTokensDetails"} {
+	for _, field := range []string{"candidatesTokensDetails", "promptTokensDetails", "cacheTokensDetails"} {
 		if details := compactTokenDetails(m[field]); details != nil {
 			compact.ObjectSet(field, details)
 		}
@@ -380,11 +381,15 @@ type MeteringObserver struct {
 	format string
 	framer *boundedEventFramer
 
-	evidenceOrder       []string
-	evidence            map[string]string
-	evidenceBytes       map[string]int
-	evidenceValueCounts map[string]int
-	retainedByteTotal   int
+	evidenceOrder []string
+	evidence      map[string]string
+	// evidenceSequence is the wire-order sequence of each slot's current value; Finish emits
+	// unique frames in that order (Gemini billing takes the last cumulative usage).
+	evidenceSequence     map[string]int
+	nextEvidenceSequence int
+	evidenceBytes        map[string]int
+	evidenceValueCounts  map[string]int
+	retainedByteTotal    int
 
 	drainComplete        bool
 	replayDrainComplete  bool
@@ -404,6 +409,7 @@ func NewMeteringObserver(format string, attachedMaxFrameBytes int) *MeteringObse
 	m := &MeteringObserver{
 		format:              format,
 		evidence:            make(map[string]string),
+		evidenceSequence:    make(map[string]int),
 		evidenceBytes:       make(map[string]int),
 		evidenceValueCounts: make(map[string]int),
 	}
@@ -414,6 +420,8 @@ func NewMeteringObserver(format string, attachedMaxFrameBytes int) *MeteringObse
 func (m *MeteringObserver) setEvidence(slot, value string) {
 	previous := m.evidence[slot]
 	if previous == value {
+		m.nextEvidenceSequence++
+		m.evidenceSequence[slot] = m.nextEvidenceSequence
 		return
 	}
 	previousBytes := m.evidenceBytes[slot]
@@ -446,6 +454,8 @@ func (m *MeteringObserver) setEvidence(slot, value string) {
 		m.evidenceOrder = append(m.evidenceOrder, slot)
 	}
 	m.evidence[slot] = value
+	m.nextEvidenceSequence++
+	m.evidenceSequence[slot] = m.nextEvidenceSequence
 	m.evidenceBytes[slot] = nextBytes
 	m.evidenceValueCounts[value] = nextCount + 1
 	if nextCount == 0 {
@@ -681,16 +691,19 @@ func (m *MeteringObserver) Finish() MeteringResult {
 		m.framer.finish()
 	}
 
-	seen := make(map[string]bool, len(m.evidenceOrder))
-	var parts []string
+	// Unique frames in wire order; a frame kept in several slots sorts by its latest use.
+	latest := make(map[string]int, len(m.evidenceOrder))
 	for _, slot := range m.evidenceOrder {
 		v := m.evidence[slot]
-		if seen[v] {
-			continue
+		if seq := m.evidenceSequence[slot]; seq > latest[v] {
+			latest[v] = seq
 		}
-		seen[v] = true
+	}
+	parts := make([]string, 0, len(latest))
+	for v := range latest {
 		parts = append(parts, v)
 	}
+	sort.Slice(parts, func(i, j int) bool { return latest[parts[i]] < latest[parts[j]] })
 
 	var pf *contract.ProtocolFailure
 	if m.protocolFailure != nil {

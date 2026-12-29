@@ -234,4 +234,27 @@ describe("exported response finalizers", () => {
       expect.objectContaining({ attemptNumber: 2, costUsd: "32", providerId: 13 })
     );
   });
+
+  it("records a zero-cost loser entry when only a zero provider multiplier waives the charge", async () => {
+    const provider = { ...createProvider(), costMultiplier: 0 };
+    const session = await createSession(provider);
+
+    const billed = await finalizeHedgeLoserBilling({
+      allContent: JSON.stringify({ usage: { input_tokens: 2, output_tokens: 3 } }),
+      attemptNumber: 3,
+      drainComplete: true,
+      loserSession: session,
+      messageRequestCreatedAtMs: 0,
+      messageRequestId: 71,
+      provider,
+      upstreamStatusCode: 200,
+    });
+
+    expect(billed).toBeNull();
+    expect(mocks.addLoserCost).toHaveBeenCalledWith(
+      71,
+      expect.anything(),
+      expect.objectContaining({ attemptNumber: 3, costUsd: "0", providerId: 13 })
+    );
+  });
 });

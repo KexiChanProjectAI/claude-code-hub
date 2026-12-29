@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
+import { calculateRequestCost, matchLongContextPricing } from "@/lib/utils/cost-calculation";
 import {
+  classifyTrack,
   convertCptModelEntry,
   convertCptTable,
   convertCptVariant,
+  findMalformedPricingValue,
 } from "@/lib/price-sync/cpt-convert";
 import type {
   CptModelEntry,
   CptPricingVariant,
   CptProviderInfo,
   CptTable,
+  CptTrack,
 } from "@/lib/price-sync/cpt-schema";
 
 const PROVIDERS: Record<string, CptProviderInfo> = {
@@ -296,6 +300,120 @@ function claudeEntry(overrides?: Partial<CptModelEntry>): CptModelEntry {
   };
 }
 
+describe("GPT-family explicit 200K tracks", () => {
+  const priority = { kind: "body_matches" as const, field: "service_tier", pattern: "priority" };
+  const gptVariant = (extraTracks: CptTrack[] = []): CptPricingVariant => ({
+    provider: "openai",
+    official: true,
+    source: "test",
+    charges: {
+      prompt: { unit: "per_M_tokens", price: "2" },
+      completion: { unit: "per_M_tokens", price: "8" },
+      cache_read: { unit: "per_M_tokens", price: "0.2" },
+      image_input: { unit: "per_M_tokens", price: "3" },
+    },
+    tracks: [
+      { label: "standard", factor: "1", triggers: [] },
+      {
+        label: ">200K",
+        factor: "2",
+        triggers: [{ kind: "input_tokens_above", threshold: 200000 }],
+      },
+      {
+        label: "priority >200K",
+        factor: "4",
+        triggers: [{ kind: "input_tokens_above", threshold: 200000 }, priority],
+      },
+      ...extraTracks,
+    ],
+  });
+  const gptEntry = (family: string, variant: CptPricingVariant): CptModelEntry => ({
+    ...claudeEntry(),
+    slug: "openai/gpt-x",
+    model_name: "gpt-x",
+    vendor: "openai",
+    family,
+    pricing: [variant],
+  });
+
+  it("emits a structured 200000 tier with priority prices instead of flat 200K fields", () => {
+    for (const family of ["gpt", "gpt-pro"]) {
+      const priceData = convertCptModelEntry(gptEntry(family, gptVariant()), PROVIDERS);
+      expect(priceData?.input_cost_per_token_above_200k_tokens).toBeUndefined();
+      expect(priceData?.input_cost_per_token_above_200k_tokens_priority).toBeUndefined();
+      const tiers = priceData?.long_context_pricing_tiers as Array<Record<string, number>>;
+      expect(tiers).toHaveLength(1);
+      expect(tiers[0].threshold_tokens).toBe(200000);
+      expect(tiers[0].input_cost_per_token).toBeCloseTo(0.000004, 12);
+      expect(tiers[0].output_cost_per_token).toBeCloseTo(0.000016, 12);
+      expect(tiers[0].input_cost_per_token_priority).toBeCloseTo(0.000008, 12);
+      expect(tiers[0].cache_read_input_token_cost_priority).toBeCloseTo(0.0000008, 12);
+      expect(tiers[0].input_cost_per_image_token).toBeCloseTo(0.000006, 12);
+      // provider 节点与顶层一致
+      expect(priceData?.pricing?.openai.long_context_pricing_tiers).toEqual(tiers);
+    }
+  });
+
+  it("keeps flat 200K fields when the variant also has a 272K flat track", () => {
+    const variant = gptVariant([
+      {
+        label: ">272K",
+        factor: "3",
+        triggers: [{ kind: "input_tokens_above", threshold: 272000 }],
+      },
+    ]);
+    const priceData = convertCptModelEntry(gptEntry("gpt", variant), PROVIDERS);
+    // 平铺字段保留;图片溢价写成同阈值的图片档位
+    expect(priceData?.long_context_pricing_tiers).toEqual([
+      { threshold_tokens: 200000, input_cost_per_image_token: 0.000006 },
+      { threshold_tokens: 272000, input_cost_per_image_token: 0.000009 },
+    ]);
+    expect(priceData?.input_cost_per_token_above_200k_tokens).toBeCloseTo(0.000004, 12);
+    expect(priceData?.input_cost_per_token_above_200k_tokens_priority).toBeCloseTo(0.000008, 12);
+    expect(priceData?.input_cost_per_token_above_272k_tokens).toBeCloseTo(0.000006, 12);
+  });
+
+  it("still emits the structured tier when the 272K track has an invalid factor", () => {
+    const variant = gptVariant([
+      {
+        label: ">272K",
+        factor: "not-a-number",
+        triggers: [{ kind: "input_tokens_above", threshold: 272000 }],
+      },
+    ]);
+    const priceData = convertCptModelEntry(gptEntry("gpt", variant), PROVIDERS);
+    expect(priceData?.input_cost_per_token_above_200k_tokens).toBeUndefined();
+    expect(priceData?.input_cost_per_token_above_272k_tokens).toBeUndefined();
+    const tiers = priceData?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers[0].threshold_tokens).toBe(200000);
+    expect(tiers[0].input_cost_per_token).toBeCloseTo(0.000004, 12);
+  });
+
+  it("still emits the structured tier when the only 272K track is priority-only", () => {
+    const variant = gptVariant([
+      {
+        label: "priority >272K",
+        factor: "6",
+        triggers: [{ kind: "input_tokens_above", threshold: 272000 }, priority],
+      },
+    ]);
+    const priceData = convertCptModelEntry(gptEntry("gpt", variant), PROVIDERS);
+    expect(priceData?.input_cost_per_token_above_200k_tokens).toBeUndefined();
+    const tiers = priceData?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers[0].threshold_tokens).toBe(200000);
+    expect(tiers[0].input_cost_per_token).toBeCloseTo(0.000004, 12);
+    expect(priceData?.input_cost_per_token_above_272k_tokens_priority).toBeCloseTo(0.000012, 12);
+  });
+
+  it("keeps flat 200K fields for other families", () => {
+    const priceData = convertCptModelEntry(gptEntry("claude-sonnet", gptVariant()), PROVIDERS);
+    expect(priceData?.long_context_pricing_tiers).toEqual([
+      { threshold_tokens: 200000, input_cost_per_image_token: 0.000006 },
+    ]);
+    expect(priceData?.input_cost_per_token_above_200k_tokens).toBeCloseTo(0.000004, 12);
+  });
+});
+
 describe("convertCptModelEntry", () => {
   it("uses the first official variant for top-level fields", () => {
     const priceData = convertCptModelEntry(claudeEntry(), PROVIDERS);
@@ -536,5 +654,821 @@ describe("convertCptTable", () => {
       table([claudeEntry({ slug: "x/__proto__", model_name: "__proto__", vendor: "other" })])
     );
     expect(Object.keys(converted.models)).toEqual([]);
+  });
+});
+
+describe("convertCptVariant custom long-context tiers", () => {
+  const base = {
+    provider: "alibaba",
+    official: true,
+    source: "test",
+    charges: {
+      prompt: { unit: "per_M_tokens", price: "0.4" },
+      completion: { unit: "per_M_tokens", price: "1.2" },
+      cache_read: { unit: "per_M_tokens", price: "0.08" },
+    },
+  } as const satisfies Omit<CptPricingVariant, "tracks">;
+
+  it("maps non-200K/272K thresholds to long_context_pricing_tiers sorted by threshold", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        {
+          label: ">128K",
+          factor: "3",
+          triggers: [{ kind: "input_tokens_above", threshold: 128000 }],
+        },
+        {
+          label: ">=32K",
+          factor: "2",
+          charge_factors: { completion: "2.5" },
+          triggers: [{ kind: "input_tokens_above", threshold: 32000, inclusive: true }],
+        },
+        { label: "standard", factor: "1", triggers: [] },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers.map((tier) => tier.threshold_tokens)).toEqual([31999, 128000]);
+    expect(tiers[0].input_cost_per_token).toBeCloseTo(0.0000008, 12);
+    expect(tiers[0].output_cost_per_token).toBeCloseTo(0.000003, 12);
+    expect(tiers[1].cache_read_input_token_cost).toBeCloseTo(0.00000024, 12);
+    expect(node?.input_cost_per_token_above_200k_tokens).toBeUndefined();
+  });
+
+  it("skips giant thresholds", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        {
+          label: "bogus",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 5_000_000_000 }],
+        },
+      ],
+    });
+    expect(node?.long_context_pricing_tiers).toBeUndefined();
+    expect(node?.input_cost_per_token).toBeCloseTo(0.0000004, 12);
+  });
+
+  it("maps only exact 200K/272K thresholds to the flat slots, others to custom tiers", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        {
+          label: ">200K",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 200000 }],
+        },
+        {
+          label: ">=200K",
+          factor: "3",
+          triggers: [{ kind: "input_tokens_above", threshold: 200000, inclusive: true }],
+        },
+        {
+          label: ">200001",
+          factor: "3",
+          triggers: [{ kind: "input_tokens_above", threshold: 200001 }],
+        },
+        {
+          label: "priority >=272K",
+          factor: "4",
+          triggers: [
+            { kind: "input_tokens_above", threshold: 272000, inclusive: true },
+            { kind: "body_matches", field: "service_tier", pattern: "^priority$" },
+          ],
+        },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers.map((tier) => tier.threshold_tokens)).toEqual([199999, 200001, 271999]);
+    expect(node?.input_cost_per_token_above_200k_tokens).toBeCloseTo(0.0000008, 12);
+    expect(node?.input_cost_per_token_above_272k_tokens_priority).toBeUndefined();
+    // >=272K 的 priority 轨道成为 271999 档位的 *_priority 价格
+    expect(tiers[2].input_cost_per_token_priority).toBeCloseTo(0.0000016, 12);
+    expect(tiers[2].input_cost_per_token).toBeUndefined();
+  });
+
+  it("merges priority prices of a custom-threshold track into the tier at the same threshold", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        {
+          label: "priority >64K",
+          factor: "4",
+          charge_factors: { completion: "5" },
+          triggers: [
+            { kind: "input_tokens_above", threshold: 64000 },
+            { kind: "body_matches", field: "service_tier", pattern: "^priority$" },
+          ],
+        },
+        {
+          label: ">64K",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 64000 }],
+        },
+        {
+          label: "priority >64K duplicate",
+          factor: "9",
+          triggers: [
+            { kind: "input_tokens_above", threshold: 64000 },
+            { kind: "body_matches", field: "service_tier", pattern: "priority" },
+          ],
+        },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers).toHaveLength(1);
+    expect(tiers[0].threshold_tokens).toBe(64000);
+    expect(tiers[0].input_cost_per_token).toBeCloseTo(0.0000008, 12);
+    expect(tiers[0].input_cost_per_token_priority).toBeCloseTo(0.0000016, 12);
+    expect(tiers[0].output_cost_per_token_priority).toBeCloseTo(0.000006, 12);
+    expect(tiers[0].cache_read_input_token_cost_priority).toBeCloseTo(0.00000032, 12);
+    // priority 档位没有 cache_write 的 priority 字段
+    expect(Object.keys(tiers[0]).some((key) => key.startsWith("cache_creation"))).toBe(false);
+  });
+
+  it("carries per_M_tokens image prices into custom tiers, not priority prices", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: {
+        ...base.charges,
+        image_input: { unit: "per_M_tokens", price: "1" },
+        image_output: { unit: "per_M_tokens", price: "30" },
+      },
+      tracks: [
+        {
+          label: ">64K",
+          factor: "2",
+          charge_factors: { image_output: "3" },
+          triggers: [{ kind: "input_tokens_above", threshold: 64000 }],
+        },
+        {
+          label: "priority >64K",
+          factor: "4",
+          triggers: [
+            { kind: "input_tokens_above", threshold: 64000 },
+            { kind: "body_matches", field: "service_tier", pattern: "priority" },
+          ],
+        },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers[0].input_cost_per_image_token).toBeCloseTo(0.000002, 12);
+    expect(tiers[0].output_cost_per_image_token).toBeCloseTo(0.00009, 12);
+    expect(tiers[0].input_cost_per_token_priority).toBeCloseTo(0.0000016, 12);
+    expect(
+      Object.keys(tiers[0]).some((key) => key.includes("image") && key.endsWith("priority"))
+    ).toBe(false);
+  });
+
+  it("does not carry per-image (scalar) charges into custom tiers", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges, image_output: { unit: "per_image", price: "0.04" } },
+      tracks: [
+        {
+          label: ">64K",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 64000 }],
+        },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers[0].output_cost_per_image_token).toBeUndefined();
+    expect(node?.output_cost_per_image).toBe(0.04);
+  });
+
+  it("ignores tier prices whose charge unit is not per_M_tokens", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: {
+        ...base.charges,
+        cache_write: { unit: "per_image", price: "5" },
+      },
+      tracks: [
+        {
+          label: ">64K",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 64000 }],
+        },
+        {
+          label: ">200K",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 200000 }],
+        },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers[0].cache_creation_input_token_cost).toBeUndefined();
+    expect(tiers[0].input_cost_per_token).toBeCloseTo(0.0000008, 12);
+    expect(node?.cache_creation_input_token_cost_above_200k_tokens).toBeUndefined();
+  });
+
+  it("deduplicates custom tiers by threshold, keeping the first track", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        {
+          label: ">128K a",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 128000 }],
+        },
+        {
+          label: ">=128001",
+          factor: "5",
+          triggers: [{ kind: "input_tokens_above", threshold: 128001, inclusive: true }],
+        },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers).toHaveLength(1);
+    expect(tiers[0].input_cost_per_token).toBeCloseTo(0.0000008, 12);
+  });
+
+  it("uses the strictest of several AND-ed thresholds", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        {
+          label: ">32K and >64K",
+          factor: "2",
+          triggers: [
+            { kind: "input_tokens_above", threshold: 64000 },
+            { kind: "input_tokens_above", threshold: 32000 },
+          ],
+        },
+        {
+          label: ">128K and >200K",
+          factor: "4",
+          triggers: [
+            { kind: "input_tokens_above", threshold: 128000 },
+            { kind: "input_tokens_above", threshold: 200000 },
+          ],
+        },
+      ],
+    });
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers.map((tier) => tier.threshold_tokens)).toEqual([64000]);
+    expect(node?.input_cost_per_token_above_200k_tokens).toBeCloseTo(0.0000016, 12);
+  });
+});
+
+describe("classifyTrack", () => {
+  const track = (triggers: CptTrack["triggers"]): CptTrack => ({
+    label: "t",
+    factor: "2",
+    triggers,
+  });
+
+  it("accepts the context-1m beta header as an auxiliary condition", () => {
+    const header = {
+      kind: "header_matches" as const,
+      header: "Anthropic-Beta",
+      pattern: "context-1m-\\d{4}",
+    };
+    expect(
+      classifyTrack(track([header, { kind: "input_tokens_above", threshold: 200000 }]))
+    ).toEqual({ kind: "tier", tier: "200k" });
+    expect(
+      classifyTrack(track([header, { kind: "input_tokens_above", threshold: 64000 }]))
+    ).toEqual({ kind: "custom_tier", thresholdTokens: 64000, priority: false });
+    expect(classifyTrack(track([header]))).toEqual({
+      kind: "unsupported",
+      reason: "no_billing_trigger",
+    });
+  });
+
+  it("skips tracks restricted by other headers or unknown triggers, with a reason", () => {
+    expect(
+      classifyTrack(
+        track([
+          { kind: "header_matches", header: "x-region", pattern: "eu" },
+          { kind: "input_tokens_above", threshold: 200000 },
+        ])
+      )
+    ).toEqual({ kind: "unsupported", reason: "restricting_header" });
+    expect(classifyTrack(track([{ kind: "endpoint_matches", pattern: "/batch" }]))).toEqual({
+      kind: "unsupported",
+      reason: "unknown_trigger",
+    });
+    expect(classifyTrack(track([{ kind: "input_tokens_above", threshold: 0 }]))).toEqual({
+      kind: "unsupported",
+      reason: "invalid_threshold",
+    });
+  });
+
+  it("classifies custom thresholds combined with priority as priority custom tiers", () => {
+    const priority = { kind: "body_matches" as const, field: "service_tier", pattern: "priority" };
+    expect(
+      classifyTrack(track([priority, { kind: "input_tokens_above", threshold: 64000 }]))
+    ).toEqual({ kind: "custom_tier", thresholdTokens: 64000, priority: true });
+    expect(
+      classifyTrack(track([priority, { kind: "input_tokens_above", threshold: 272000 }]))
+    ).toEqual({ kind: "priority_tier", tier: "272k" });
+    expect(
+      classifyTrack(
+        track([priority, { kind: "input_tokens_above", threshold: 272000, inclusive: true }])
+      )
+    ).toEqual({ kind: "custom_tier", thresholdTokens: 271999, priority: true });
+    expect(
+      classifyTrack(track([{ kind: "input_tokens_above", threshold: 200001, inclusive: true }]))
+    ).toEqual({ kind: "tier", tier: "200k" });
+    expect(classifyTrack(track([priority]))).toEqual({ kind: "priority" });
+  });
+});
+
+describe("flat 200K/272K tracks with image-token premiums", () => {
+  const imageVariant = (threshold: number, textCharges = true): CptPricingVariant => ({
+    provider: "anthropic",
+    official: true,
+    source: "test",
+    charges: {
+      ...(textCharges
+        ? {
+            prompt: { unit: "per_M_tokens", price: "2" },
+            completion: { unit: "per_M_tokens", price: "8" },
+          }
+        : {}),
+      image_input: { unit: "per_M_tokens", price: "3" },
+      image_output: { unit: "per_M_tokens", price: "30" },
+    },
+    tracks: [
+      { label: "standard", factor: "1", triggers: [] },
+      {
+        label: "long",
+        factor: "2",
+        triggers: [{ kind: "input_tokens_above", threshold }],
+      },
+    ],
+  });
+  const entry = (variant: CptPricingVariant): CptModelEntry => ({
+    ...claudeEntry(),
+    family: "claude-sonnet",
+    pricing: [variant],
+  });
+
+  it.each([
+    [200000, "input_cost_per_token_above_200k_tokens", 210000],
+    [272000, "input_cost_per_token_above_272k_tokens", 280000],
+  ] as const)(
+    "keeps flat text prices and adds an image-only tier at %i, billed together",
+    (threshold, flatField, inputTokens) => {
+      const priceData = convertCptModelEntry(entry(imageVariant(threshold)), PROVIDERS);
+      expect(priceData?.[flatField]).toBeCloseTo(0.000004, 12);
+      expect(priceData?.long_context_pricing_tiers).toEqual([
+        {
+          threshold_tokens: threshold,
+          input_cost_per_image_token: 0.000006,
+          output_cost_per_image_token: 0.00006,
+        },
+      ]);
+
+      const usage = {
+        input_tokens: inputTokens,
+        input_image_tokens: 1000,
+        output_image_tokens: 100,
+      };
+      const match = matchLongContextPricing(usage, priceData!);
+      const cost = calculateRequestCost(usage, priceData!, {
+        longContextPricing: match?.pricing ?? null,
+      });
+      // 文字按平铺 2x 价,图片按档位 2x 图片价
+      const expected = inputTokens * 0.000004 + 1000 * 0.000006 + 100 * 0.00006;
+      expect(Number(cost.toString())).toBeCloseTo(expected, 10);
+
+      // 未越过阈值时按基础价
+      const small = { input_tokens: 1000, input_image_tokens: 1000 };
+      const smallMatch = matchLongContextPricing(small, priceData!);
+      const smallCost = calculateRequestCost(small, priceData!, {
+        longContextPricing: smallMatch?.pricing ?? null,
+      });
+      expect(Number(smallCost.toString())).toBeCloseTo(1000 * 0.000002 + 1000 * 0.000003, 10);
+    }
+  );
+
+  it("keeps the tier for an image-only model", () => {
+    const node = convertCptVariant(imageVariant(200000, false));
+    expect(node).not.toBeNull();
+    expect(node?.input_cost_per_image_token).toBeCloseTo(0.000003, 12);
+    expect(node?.long_context_pricing_tiers).toEqual([
+      {
+        threshold_tokens: 200000,
+        input_cost_per_image_token: 0.000006,
+        output_cost_per_image_token: 0.00006,
+      },
+    ]);
+  });
+
+  it("marks converted records as CPT so provider-node overlays clear copied fees", () => {
+    const priceData = convertCptModelEntry(entry(imageVariant(200000)), PROVIDERS);
+    expect(priceData?.price_table_format).toBe("cpt-v1");
+  });
+});
+
+describe("charge currency resolution", () => {
+  const variant = (charges: CptPricingVariant["charges"]): CptPricingVariant => ({
+    provider: "deepseek",
+    official: true,
+    source: "test",
+    charges,
+    tracks: [
+      { label: "standard", factor: "1", triggers: [] },
+      {
+        label: ">64K",
+        factor: "2",
+        triggers: [{ kind: "input_tokens_above", threshold: 64000 }],
+      },
+    ],
+  });
+
+  it("rejects charges without their own currency when the table default is not USD", () => {
+    const node = convertCptVariant(
+      variant({
+        prompt: { unit: "per_M_tokens", price: "10" },
+        completion: { unit: "per_M_tokens", price: "20" },
+        web_search: { unit: "per_k_calls", price: "5" },
+      }),
+      { defaultCurrency: "CNY" }
+    );
+    expect(node).toBeNull();
+  });
+
+  it("uses a charge's own currency over the table default", () => {
+    const node = convertCptVariant(
+      variant({
+        prompt: { unit: "per_M_tokens", price: "1", currency: "USD" },
+        completion: { unit: "per_M_tokens", price: "20" },
+      }),
+      { defaultCurrency: "CNY" }
+    );
+    expect(node?.input_cost_per_token).toBeCloseTo(0.000001, 12);
+    expect(node?.output_cost_per_token).toBeUndefined();
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers[0].input_cost_per_token).toBeCloseTo(0.000002, 12);
+    expect(tiers[0].output_cost_per_token).toBeUndefined();
+
+    const usdCharge = convertCptVariant(
+      variant({ prompt: { unit: "per_M_tokens", price: "1", currency: "usd" } })
+    );
+    expect(usdCharge?.input_cost_per_token).toBeCloseTo(0.000001, 12);
+    const cnyCharge = convertCptVariant(
+      variant({ prompt: { unit: "per_M_tokens", price: "1", currency: "CNY" } })
+    );
+    expect(cnyCharge).toBeNull();
+  });
+
+  it("applies the table currency in convertCptTable", () => {
+    const converted = convertCptTable({
+      schema: "cchp.pricing-table/v1",
+      version: "v1",
+      currency: "CNY",
+      refreshed_at: "2026-07-01T00:00:00.000Z",
+      providers: PROVIDERS,
+      models: [
+        {
+          ...claudeEntry(),
+          model_name: "cny-model",
+          aliases: [],
+          pricing: [variant({ prompt: { unit: "per_M_tokens", price: "10" } })],
+        },
+        {
+          ...claudeEntry(),
+          model_name: "usd-model",
+          aliases: [],
+          pricing: [variant({ prompt: { unit: "per_M_tokens", price: "1", currency: "USD" } })],
+        },
+      ],
+    });
+    expect(Object.keys(converted.models)).toEqual(["usd-model"]);
+  });
+});
+
+describe("track precedence, malformed data and aliases", () => {
+  const base = {
+    provider: "anthropic",
+    official: true,
+    source: "test",
+    charges: {
+      prompt: { unit: "per_M_tokens", price: "2" },
+      completion: { unit: "per_M_tokens", price: "8" },
+      cache_read: { unit: "per_M_tokens", price: "0.2" },
+      image_input: { unit: "per_M_tokens", price: "3" },
+    },
+  } as const satisfies Omit<CptPricingVariant, "tracks">;
+
+  it("keeps the whole first track when normalized thresholds collide", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        {
+          label: ">200000",
+          factor: "2",
+          triggers: [{ kind: "input_tokens_above", threshold: 200000 }],
+        },
+        {
+          label: ">=200001",
+          factor: "3",
+          triggers: [{ kind: "input_tokens_above", threshold: 200001, inclusive: true }],
+        },
+        {
+          label: "priority",
+          factor: "4",
+          triggers: [{ kind: "body_matches", field: "service_tier", pattern: "priority" }],
+        },
+        {
+          label: "priority again",
+          factor: "9",
+          triggers: [{ kind: "body_matches", field: "service_tier", pattern: "priority" }],
+        },
+      ],
+    });
+    expect(node?.input_cost_per_token_above_200k_tokens).toBeCloseTo(0.000004, 12);
+    expect(node?.output_cost_per_token_above_200k_tokens).toBeCloseTo(0.000016, 12);
+    expect(node?.cache_read_input_token_cost_above_200k_tokens).toBeCloseTo(0.0000004, 12);
+    expect(node?.long_context_pricing_tiers).toEqual([
+      { threshold_tokens: 200000, input_cost_per_image_token: 0.000006 },
+    ]);
+    expect(node?.input_cost_per_token_priority).toBeCloseTo(0.000008, 12);
+  });
+
+  it("does not treat malformed tracks as the default track", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        null as never,
+        { label: "missing", factor: "5" } as never,
+        { label: "null trigger", factor: "5", triggers: [null] } as never,
+      ],
+    });
+    // 基础价不被畸形轨道的 factor 改写
+    expect(node?.input_cost_per_token).toBeCloseTo(0.000002, 12);
+    expect(node?.long_context_pricing_tiers).toBeUndefined();
+  });
+
+  it("rejects negative factors on default, priority and tier tracks", () => {
+    const node = convertCptVariant({
+      ...base,
+      charges: { ...base.charges },
+      tracks: [
+        { label: "standard", factor: "1", charge_factors: { prompt: "-1" }, triggers: [] },
+        {
+          label: "priority",
+          factor: "-2",
+          triggers: [{ kind: "body_matches", field: "service_tier", pattern: "priority" }],
+        },
+        {
+          label: ">64K",
+          factor: "2",
+          charge_factors: { completion: "-3" },
+          triggers: [{ kind: "input_tokens_above", threshold: 64000 }],
+        },
+      ],
+    });
+    expect(node?.input_cost_per_token).toBeUndefined();
+    expect(node?.output_cost_per_token).toBeCloseTo(0.000008, 12);
+    expect(node?.input_cost_per_token_priority).toBeUndefined();
+    const tiers = node?.long_context_pricing_tiers as Array<Record<string, number>>;
+    expect(tiers[0].output_cost_per_token).toBeUndefined();
+    for (const value of Object.values(node ?? {})) {
+      if (typeof value === "number") expect(value).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("skips prototype-polluting provider names", () => {
+    const priceData = convertCptModelEntry(
+      {
+        ...claudeEntry(),
+        pricing: [
+          { ...claudeVariant(), provider: "__proto__", official: false },
+          { ...claudeVariant(), provider: "constructor", official: false },
+          claudeVariant(),
+        ],
+      },
+      PROVIDERS
+    );
+    expect(Object.keys(priceData?.pricing ?? {})).toEqual(["anthropic"]);
+    expect(Object.getPrototypeOf(priceData?.pricing)).toBe(Object.prototype);
+  });
+
+  it("trims and deduplicates aliases so they cannot overwrite canonical models", () => {
+    const converted = convertCptTable({
+      schema: "cchp.pricing-table/v1",
+      version: "v1",
+      currency: "USD",
+      refreshed_at: "2026-07-01T00:00:00.000Z",
+      providers: PROVIDERS,
+      models: [
+        claudeEntry({ model_name: "model-a", aliases: [" model-b ", "model-a ", " a1", "a1"] }),
+        claudeEntry({ model_name: "model-b", aliases: [], display_name: "B" }),
+      ],
+    });
+    expect(Object.keys(converted.models).sort()).toEqual(["a1", "model-a", "model-b"]);
+    expect(converted.models["model-a"].aliases).toEqual(["model-b", "a1"]);
+    expect(converted.models["model-b"].display_name).toBe("B");
+  });
+
+  it("skips a model whose conversion throws instead of aborting the table", () => {
+    const broken = claudeEntry({ model_name: "broken", aliases: [] });
+    Object.defineProperty(broken, "pricing", {
+      get() {
+        throw new Error("boom");
+      },
+    });
+    const converted = convertCptTable({
+      schema: "cchp.pricing-table/v1",
+      version: "v1",
+      currency: "USD",
+      refreshed_at: "2026-07-01T00:00:00.000Z",
+      providers: PROVIDERS,
+      models: [broken, claudeEntry({ model_name: "fine", aliases: [] })],
+    });
+    expect(Object.keys(converted.models)).toEqual(["fine"]);
+    expect(converted.failures).toEqual({ broken: "conversion_error" });
+  });
+
+  it("excludes models with parse issues and reports them with their aliases", () => {
+    const converted = convertCptTable({
+      schema: "cchp.pricing-table/v1",
+      version: "v1",
+      currency: "USD",
+      refreshed_at: "2026-07-01T00:00:00.000Z",
+      providers: PROVIDERS,
+      issues: { "model-b": "malformed_track" },
+      models: [
+        // model-a 的别名与失败模型同名,不能覆盖失败模型的原记录
+        claudeEntry({ model_name: "model-a", aliases: ["model-b", "a1"] }),
+        claudeEntry({ model_name: "model-b", aliases: [" b1 ", "model-a"] }),
+      ],
+    });
+    expect(Object.keys(converted.models).sort()).toEqual(["a1", "model-a"]);
+    expect(converted.failures).toEqual({ "model-b": "malformed_track", b1: "malformed_track" });
+  });
+});
+
+describe("malformed supported pricing values", () => {
+  const table = (models: CptModelEntry[], issueAliases?: Record<string, string[]>) => ({
+    schema: "cchp.pricing-table/v1" as const,
+    version: "v1",
+    currency: "USD",
+    refreshed_at: "2026-07-01T00:00:00.000Z",
+    providers: PROVIDERS,
+    models,
+    ...(issueAliases ? { issues: { gone: "malformed_model" as const }, issueAliases } : {}),
+  });
+  const withVariant = (name: string, variant: Partial<CptPricingVariant>, aliases?: string[]) =>
+    claudeEntry({
+      model_name: name,
+      aliases: aliases ?? [],
+      pricing: [claudeVariant(variant)],
+    });
+
+  it("fails the whole model when one supported charge price is malformed", () => {
+    const converted = convertCptTable(
+      table([
+        claudeEntry({ model_name: "fine", aliases: [] }),
+        withVariant(
+          "half",
+          {
+            charges: {
+              prompt: { unit: "per_M_tokens", price: "1" },
+              completion: { unit: "per_M_tokens", price: "bad" },
+            },
+          },
+          ["half-alias"]
+        ),
+      ])
+    );
+    expect(Object.keys(converted.models)).toEqual(["fine"]);
+    expect(converted.failures).toEqual({
+      half: "malformed_value",
+      "half-alias": "malformed_value",
+    });
+  });
+
+  it.each([
+    ["hex price", { charges: { prompt: { unit: "per_M_tokens", price: "0x10" } } }],
+    ["negative price", { charges: { prompt: { unit: "per_M_tokens", price: "-1" } } }],
+    [
+      "unparseable default factor",
+      {
+        charges: { prompt: { unit: "per_M_tokens", price: "1" } },
+        tracks: [{ label: "std", factor: "one", triggers: [] }],
+      },
+    ],
+    [
+      "malformed charge factor",
+      {
+        charges: { prompt: { unit: "per_M_tokens", price: "1" } },
+        tracks: [
+          {
+            label: ">200K",
+            factor: "2",
+            charge_factors: { prompt: "x" },
+            triggers: [{ kind: "input_tokens_above", threshold: 200000 }],
+          },
+        ],
+      },
+    ],
+    [
+      "string inclusive",
+      {
+        charges: { prompt: { unit: "per_M_tokens", price: "1" } },
+        tracks: [
+          {
+            label: ">200K",
+            factor: "2",
+            triggers: [{ kind: "input_tokens_above", threshold: 200000, inclusive: "false" }],
+          },
+        ],
+      },
+    ],
+    [
+      "string threshold",
+      {
+        charges: { prompt: { unit: "per_M_tokens", price: "1" } },
+        tracks: [
+          {
+            label: ">200K",
+            factor: "2",
+            triggers: [{ kind: "input_tokens_above", threshold: "1" }],
+          },
+        ],
+      },
+    ],
+  ])("treats a %s as a model-level failure", (_label, variant) => {
+    const entry = withVariant("m", variant as Partial<CptPricingVariant>);
+    expect(findMalformedPricingValue(entry, "USD")).toBe(true);
+    expect(convertCptTable(table([entry])).failures).toEqual({ m: "malformed_value" });
+  });
+
+  it("keeps the intentional skip for non-USD and unsupported charges", () => {
+    const cnyOnly = withVariant("cny", {
+      charges: { prompt: { unit: "per_M_tokens", price: "bad", currency: "CNY" } },
+    });
+    const unsupported = withVariant("extra", {
+      charges: {
+        prompt: { unit: "per_M_tokens", price: "1" },
+        audio_seconds: { unit: "per_second", price: "bad" },
+      },
+      tracks: [
+        { label: "std", factor: "1", triggers: [] },
+        // 不支持的轨道不会被应用,factor 无效也不算畸形
+        {
+          label: "eu",
+          factor: "?",
+          triggers: [{ kind: "header_matches", header: "x", pattern: "y" }],
+        },
+      ],
+    });
+    expect(findMalformedPricingValue(cnyOnly, "USD")).toBe(false);
+    expect(findMalformedPricingValue(unsupported, "USD")).toBe(false);
+    const converted = convertCptTable(table([cnyOnly, unsupported]));
+    expect(Object.keys(converted.models)).toEqual(["extra"]);
+    expect(converted.failures).toEqual({});
+  });
+
+  it("reports a model with supported charges that converts to nothing", () => {
+    const entry = withVariant("proto", {
+      provider: "__proto__",
+      charges: { prompt: { unit: "per_M_tokens", price: "1" } },
+    });
+    expect(convertCptTable(table([entry])).failures).toEqual({ proto: "malformed_value" });
+  });
+
+  it("treats only boolean true inclusive as >=", () => {
+    const track = (inclusive: unknown) =>
+      ({
+        label: "t",
+        factor: "2",
+        triggers: [{ kind: "input_tokens_above", threshold: 64000, inclusive }],
+      }) as unknown as CptTrack;
+    expect(classifyTrack(track(false))).toEqual({
+      kind: "custom_tier",
+      thresholdTokens: 64000,
+      priority: false,
+    });
+    expect(classifyTrack(track("true"))).toMatchObject({ thresholdTokens: 64000 });
+    expect(classifyTrack(track(true))).toMatchObject({ thresholdTokens: 63999 });
+  });
+
+  it("keeps aliases of structurally malformed entries and blocks other aliases from taking them", () => {
+    const converted = convertCptTable(
+      table([claudeEntry({ model_name: "other", aliases: ["gone-alias", "o1"] })], {
+        gone: ["gone-alias"],
+      })
+    );
+    expect(Object.keys(converted.models).sort()).toEqual(["o1", "other"]);
+    expect(converted.failures).toEqual({
+      gone: "malformed_model",
+      "gone-alias": "malformed_model",
+    });
   });
 });

@@ -67,6 +67,8 @@ function buildSettingKey(setting: SpecialSetting): string {
         setting.pricingScope ?? null,
         setting.thresholdTokens ?? null,
       ]);
+    case "time_based_pricing":
+      return JSON.stringify([setting.type, setting.hit, setting.windowIndex, setting.billedAt]);
     case "thinking_signature_rectifier":
       return JSON.stringify([
         setting.type,

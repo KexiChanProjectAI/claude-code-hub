@@ -46,6 +46,38 @@ const SUPPORTED_TOP_LEVEL_BILLING_KEYS = new Set([
   "input_cost_per_image_token",
 ]);
 
+/**
+ * 返回第一个取值非法的顶层计费字段名（存在但不是有限非负数），全部合法时返回 null。
+ * null 视为未配置。手动保存与批量导入共用，避免负价格抵消其他计费项。
+ */
+export function findInvalidTopLevelBillingPrice(priceData: Record<string, unknown>): string | null {
+  for (const key of SUPPORTED_TOP_LEVEL_BILLING_KEYS) {
+    const value = priceData[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return key;
+  }
+  return null;
+}
+
+/**
+ * 去掉值为 null 的价格类字段（null 表示“未配置”，例如导入的 LiteLLM 记录）。
+ * 批量导入、编辑器预填与手动保存共用，使导入后的记录能原样再保存。
+ * 递归处理对象与数组里的对象，不删除数组元素本身；非价格字段的 null 保留。
+ */
+export function stripNullPriceFields<T>(value: T, path = ""): T {
+  if (Array.isArray(value)) {
+    return value.map((item, index) => stripNullPriceFields(item, `${path}[${index}]`)) as T;
+  }
+  if (!isPlainObject(value)) return value;
+  const result: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value)) {
+    const nestedPath = path ? `${path}.${key}` : key;
+    if (nested === null && isPriceLikeFieldPath(nestedPath)) continue;
+    result[key] = stripNullPriceFields(nested, nestedPath);
+  }
+  return result as T;
+}
+
 const SUPPORTED_LONG_CONTEXT_KEYS = new Set([
   "input_multiplier",
   "output_multiplier",
@@ -73,7 +105,17 @@ const CORE_TOP_LEVEL_FIELDS = new Set([
   ...SUPPORTED_TOP_LEVEL_BILLING_KEYS,
 ]);
 
+/** 由价格编辑抽屉的阶梯 / 分时编辑器单独管理、在详情中单独展示的字段 */
+export const DYNAMIC_PRICING_FIELDS = new Set([
+  "long_context_pricing",
+  "long_context_pricing_tiers",
+  "time_based_pricing",
+]);
+
 const NON_EDITABLE_MANAGED_FIELDS = new Set([
+  ...DYNAMIC_PRICING_FIELDS,
+  // CPT 来源标记：编辑/保存为手动价格后不再是镜像默认 provider 的云端记录，预填时去掉
+  "price_table_format",
   "mode",
   "display_name",
   "litellm_provider",
@@ -111,7 +153,14 @@ function humanizeKey(key: string): string {
   return key.replace(/_/g, " ").replace(/\b([a-z])/g, (match) => match.toUpperCase());
 }
 
+/**
+ * 名字像价格、实际是元数据（非数值）的字段：不参与数值转换，也不归为价格字段。
+ * price_table_format 是 CPT 转换记录的来源标记（"cpt-v1"）。
+ */
+const NON_BILLING_METADATA_KEYS = new Set(["price_table_format"]);
+
 export function isPriceLikeFieldKey(key: string): boolean {
+  if (NON_BILLING_METADATA_KEYS.has(key)) return false;
   return /(cost|price|rate|multiplier|per_|second|session|query|page|pixel|character|dbu)/i.test(
     key
   );
@@ -184,9 +233,21 @@ function pushEntries(
   }
 }
 
+function withoutDynamicPricingFields(node: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(node).filter(([key]) => !DYNAMIC_PRICING_FIELDS.has(key))
+  );
+}
+
+/** 价格节点是否带有动态定价字段（阶梯或分时） */
+export function hasDynamicPricingFields(node: unknown): boolean {
+  return isPlainObject(node) && [...DYNAMIC_PRICING_FIELDS].some((key) => node[key] != null);
+}
+
 export function collectModelPriceFieldEntries(priceData: ModelPriceData): ModelPriceFieldEntry[] {
   const entries: ModelPriceFieldEntry[] = [];
-  const { pricing, ...topLevel } = priceData;
+  const { pricing, ...rest } = priceData;
+  const topLevel = withoutDynamicPricingFields(rest);
 
   pushEntries(entries, topLevel, "", "top_level");
 
@@ -195,9 +256,10 @@ export function collectModelPriceFieldEntries(priceData: ModelPriceData): ModelP
       if (!isPlainObject(providerPricing)) {
         continue;
       }
+      // 供应商节点里的阶梯 / 分时与顶层一样由动态定价摘要单独展示，不作为原始 JSON 字段
       pushEntries(
         entries,
-        providerPricing,
+        withoutDynamicPricingFields(providerPricing),
         `pricing.${providerKey}`,
         "provider_pricing",
         providerKey
@@ -222,6 +284,8 @@ function collectDynamicPriceLikeNumbers(node: unknown, path = ""): number[] {
 
   const result: number[] = [];
   for (const [key, value] of Object.entries(node)) {
+    // 阶梯 / 分时字段（顶层或 provider 节点内）由 hasValidPriceData 按显式单价单独判断
+    if (DYNAMIC_PRICING_FIELDS.has(key)) continue;
     const nextPath = path ? `${path}.${key}` : key;
     result.push(...collectDynamicPriceLikeNumbers(value, nextPath));
   }
@@ -229,18 +293,33 @@ function collectDynamicPriceLikeNumbers(node: unknown, path = ""): number[] {
 }
 
 export function collectAdditionalPriceLikeNumbers(priceData: ModelPriceData): number[] {
+  // 倍率不能让价格“看起来有效”；动态定价字段在遍历时跳过
   return collectDynamicPriceLikeNumbers(priceData);
 }
 
 export function getEditableExtraPriceData(priceData: ModelPriceData): Record<string, unknown> {
   const result: Record<string, unknown> = {};
 
-  for (const [key, value] of Object.entries(priceData)) {
+  for (const [key, value] of Object.entries(stripNullPriceFields(priceData))) {
     if (NON_EDITABLE_MANAGED_FIELDS.has(key) || value === undefined) {
       continue;
     }
-    result[key] = value;
+    result[key] = key === "pricing" ? withoutProviderDynamicPricing(value) : value;
   }
 
   return result;
+}
+
+/**
+ * 手动价格不会选择 provider 节点，节点内的阶梯 / 分时规则永远不生效（保存时也会被拒绝）。
+ * 从云端或 CPT 数据预填 / 编辑时去掉这些字段，避免未改动的保存被拒。
+ */
+function withoutProviderDynamicPricing(pricing: unknown): unknown {
+  if (!isPlainObject(pricing)) return pricing;
+  return Object.fromEntries(
+    Object.entries(pricing).map(([providerKey, node]) => [
+      providerKey,
+      isPlainObject(node) ? withoutDynamicPricingFields(node) : node,
+    ])
+  );
 }

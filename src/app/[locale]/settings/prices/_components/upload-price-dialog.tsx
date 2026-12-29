@@ -17,6 +17,18 @@ import {
 import { useRouter } from "@/i18n/routing";
 import { uploadPriceTable } from "@/lib/api-client/v1/actions/model-prices";
 import type { PriceUpdateResult } from "@/types/model-price";
+import { formatPriceImportFailedReason } from "./dynamic-pricing-editor";
+
+const MAX_FAILED_REASONS_SHOWN = 10;
+
+/** 上传结果分类：全部失败（没有任何条目成功）、部分失败、成功 */
+export function classifyPriceUpdateResult(
+  result: PriceUpdateResult
+): "failed" | "partial" | "success" {
+  if (result.failed.length === 0) return "success";
+  const succeeded = result.added.length + result.updated.length + result.unchanged.length;
+  return succeeded === 0 ? "failed" : "partial";
+}
 
 interface PageLoadingOverlayProps {
   active: boolean;
@@ -59,10 +71,12 @@ export function UploadPriceDialog({
 }: UploadPriceDialogProps) {
   const t = useTranslations("settings.prices");
   const tCommon = useTranslations("settings.common");
+  const tDynamic = useTranslations("settings.prices.dynamicPricing");
   const router = useRouter();
   const [open, setOpen] = useState(defaultOpen);
   const [uploading, setUploading] = useState(false);
   const [result, setResult] = useState<PriceUpdateResult | null>(null);
+  const failedReasonEntries = Object.entries(result?.failedReasons ?? {});
   const [cloudModelCount, setCloudModelCount] = useState<number | null>(null);
   const [cloudModelCountStatus, setCloudModelCountStatus] = useState<
     "idle" | "loading" | "loaded" | "error"
@@ -158,8 +172,19 @@ export function UploadPriceDialog({
 
       setResult(response.data);
       const totalUpdates = response.data.added.length + response.data.updated.length;
-      toast.success(t("dialog.updateSuccess", { count: totalUpdates }));
-      window.dispatchEvent(new Event("price-data-updated"));
+      const outcome = classifyPriceUpdateResult(response.data);
+      if (outcome === "failed") {
+        toast.error(t("dialog.updateAllFailed", { failed: response.data.failed.length }));
+      } else if (outcome === "partial") {
+        toast.warning(
+          t("dialog.updatePartial", { count: totalUpdates, failed: response.data.failed.length })
+        );
+      } else {
+        toast.success(t("dialog.updateSuccess", { count: totalUpdates }));
+      }
+      if (totalUpdates > 0) {
+        window.dispatchEvent(new Event("price-data-updated"));
+      }
     } catch (error) {
       console.error("更新失败:", error);
       toast.error(t("dialog.updateFailed"));
@@ -332,6 +357,29 @@ export function UploadPriceDialog({
                       {result.failed.length > 3 &&
                         t("dialog.results.more", { count: result.failed.length - 3 })}
                     </div>
+                    {failedReasonEntries.length > 0 && (
+                      <ul
+                        data-testid="price-upload-failed-reasons"
+                        className="mt-1 ml-6 space-y-0.5 text-xs text-red-700 dark:text-red-400"
+                      >
+                        {failedReasonEntries
+                          .slice(0, MAX_FAILED_REASONS_SHOWN)
+                          .map(([name, reason]) => (
+                            <li key={name} className="break-all">
+                              <span className="font-mono">{name}</span>
+                              {": "}
+                              {formatPriceImportFailedReason(reason, tDynamic)}
+                            </li>
+                          ))}
+                        {failedReasonEntries.length > MAX_FAILED_REASONS_SHOWN && (
+                          <li>
+                            {t("dialog.results.more", {
+                              count: failedReasonEntries.length - MAX_FAILED_REASONS_SHOWN,
+                            })}
+                          </li>
+                        )}
+                      </ul>
+                    )}
                   </div>
                 )}
               </div>

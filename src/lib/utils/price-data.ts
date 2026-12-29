@@ -5,9 +5,34 @@ function hasValidNumericPrice(values: unknown[]): boolean {
   return values.some((value) => typeof value === "number" && Number.isFinite(value) && value >= 0);
 }
 
+const TIER_EXPLICIT_COST_KEYS = [
+  "input_cost_per_token",
+  "output_cost_per_token",
+  "cache_creation_input_token_cost",
+  "cache_creation_input_token_cost_above_1hr",
+  "cache_read_input_token_cost",
+  "input_cost_per_token_priority",
+  "output_cost_per_token_priority",
+  "cache_read_input_token_cost_priority",
+  "input_cost_per_image_token",
+  "output_cost_per_image_token",
+] as const;
+
+function collectTierCosts(priceData: ModelPriceData): unknown[] {
+  const tiers = priceData.long_context_pricing_tiers;
+  if (!Array.isArray(tiers)) return [];
+  // 只认显式单价；倍率需要基础价才有意义，不能单独让价格数据“看起来有效”
+  return tiers.flatMap((tier) =>
+    tier && typeof tier === "object" && !Array.isArray(tier)
+      ? TIER_EXPLICIT_COST_KEYS.map((key) => (tier as unknown as Record<string, unknown>)[key])
+      : []
+  );
+}
+
 function collectNumericCosts(priceData: ModelPriceData): unknown[] {
   const longContextPricing = priceData.long_context_pricing;
   return [
+    ...collectTierCosts(priceData),
     priceData.input_cost_per_token,
     priceData.output_cost_per_token,
     priceData.input_cost_per_request,
@@ -34,16 +59,12 @@ function collectNumericCosts(priceData: ModelPriceData): unknown[] {
     priceData.output_cost_per_token_priority,
     priceData.cache_read_input_token_cost_priority,
     priceData.output_cost_per_image,
-    longContextPricing?.input_multiplier,
-    longContextPricing?.output_multiplier,
-    longContextPricing?.cache_creation_input_multiplier,
-    longContextPricing?.cache_creation_input_multiplier_above_1hr,
-    longContextPricing?.cache_read_input_multiplier,
-    longContextPricing?.input_cost_per_token,
-    longContextPricing?.output_cost_per_token,
-    longContextPricing?.cache_creation_input_token_cost,
-    longContextPricing?.cache_creation_input_token_cost_above_1hr,
-    longContextPricing?.cache_read_input_token_cost,
+    // 旧版单档位只认显式单价；倍率离开基础价没有意义
+    ...(longContextPricing && typeof longContextPricing === "object"
+      ? TIER_EXPLICIT_COST_KEYS.map(
+          (key) => (longContextPricing as unknown as Record<string, unknown>)[key]
+        )
+      : []),
   ];
 }
 
@@ -65,7 +86,11 @@ export function hasValidPriceData(priceData: ModelPriceData): boolean {
   if (pricing && typeof pricing === "object" && !Array.isArray(pricing)) {
     for (const value of Object.values(pricing)) {
       if (value && typeof value === "object" && !Array.isArray(value)) {
-        if (hasValidNumericPrice(Object.values(value))) {
+        // 节点内的阶梯 / 分时同样只认显式单价（倍率不算）
+        if (
+          hasValidNumericPrice(Object.values(value)) ||
+          hasValidPriceData({ ...(value as ModelPriceData), pricing: undefined })
+        ) {
           return true;
         }
       }

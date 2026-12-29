@@ -10,6 +10,7 @@ import { getEnvConfig } from "@/lib/config/env.schema";
 import { logger } from "@/lib/logger";
 import { findInstanceForFormat } from "@/lib/provider-protocols/expand";
 import type { Provider } from "@/types/provider";
+import { markResponseCompletedAt } from "../proxy/dynamic-pricing";
 import { ProxyError, sanitizeUrl } from "../proxy/errors";
 import {
   buildThinkingSignatureRectifierAudit,
@@ -402,6 +403,8 @@ export async function handleEdgeComplete(
     if (!hedgeParticipant) session.setProvider(provider);
     attempt.status = "winner";
     state.phase = "completing";
+    // 分时定价按 edge 上报的上游完成时刻匹配，而不是本地开始结算的时刻
+    markResponseCompletedAt(session, winner.timing.endedAtMs);
     await saveEdgeState(state, getEnvConfig().CCH_EDGE_STATE_TTL_SECONDS);
 
     let runLoserBilling: (() => Promise<void>) | null = null;

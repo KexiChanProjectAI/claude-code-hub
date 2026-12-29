@@ -228,6 +228,7 @@ describe("finalizeHedgeLoserBilling Codex priority snapshot", () => {
         requestedServiceTier: "priority",
         context1mApplied: false,
         groupCostMultiplier: 1,
+        cacheTtlResolved: null,
       },
     });
 
@@ -273,6 +274,7 @@ describe("finalizeHedgeLoserBilling Codex priority snapshot", () => {
         requestedServiceTier: "priority",
         context1mApplied: false,
         groupCostMultiplier: 3,
+        cacheTtlResolved: null,
       },
     });
 
@@ -330,5 +332,59 @@ describe("finalizeHedgeLoserBilling Codex priority snapshot", () => {
     expect(mocks.settleLeaseBudgets).toHaveBeenCalledWith(
       expect.objectContaining({ requestId: "124:hedge-loser:12:2", cost: 200 })
     );
+  });
+
+  it("prices aggregate cache creation with the loser's captured TTL, not the synced winner's", async () => {
+    const loserProvider = createCodexProvider({
+      id: 13,
+      name: "initial-claude-loser",
+      providerType: "claude",
+    });
+    const loserSession = await createLoserSession(loserProvider);
+    // syncWinningAttemptSession copied the alternative winner's 5m TTL onto the shared session.
+    loserSession.setCacheTtlResolved("5m");
+    loserSession.getResolvedPricingByBillingSource = vi.fn(async () => ({
+      resolvedModelName: "claude-x",
+      resolvedPricingProviderKey: "anthropic",
+      source: "official_fallback",
+      priceData: {
+        input_cost_per_token: 1,
+        output_cost_per_token: 10,
+        cache_creation_input_token_cost: 2,
+        cache_creation_input_token_cost_above_1hr: 5,
+      },
+    }));
+    // Aggregate cache creation only, no per-TTL breakdown.
+    const allContent = JSON.stringify({
+      usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 100 },
+    });
+    const bill = (cacheTtlResolved: "5m" | "1h" | null) =>
+      finalizeHedgeLoserBilling({
+        messageRequestId: 125,
+        messageRequestCreatedAtMs: new Date("2026-06-08T00:00:00.000Z").getTime(),
+        loserSession,
+        provider: loserProvider,
+        attemptNumber: 1,
+        upstreamStatusCode: 200,
+        allContent,
+        drainComplete: true,
+        billingContext: {
+          originalModel: "claude-x",
+          redirectedModel: "claude-x",
+          requestedServiceTier: null,
+          context1mApplied: false,
+          groupCostMultiplier: 1,
+          cacheTtlResolved,
+        },
+      });
+
+    expect(await bill("1h")).toBe("500");
+    expect(mocks.addMessageRequestHedgeLoserCost.mock.calls[0]?.[2]).toEqual(
+      expect.objectContaining({ cacheCreationInputTokens: 100 })
+    );
+    // Control: the same snapshot path with a 5m capture uses the 5m price.
+    expect(await bill("5m")).toBe("200");
+    // The shared session itself is left untouched.
+    expect(loserSession.getCacheTtlResolved()).toBe("5m");
   });
 });

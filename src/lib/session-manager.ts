@@ -14,6 +14,10 @@ import {
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { logger } from "@/lib/logger";
 import { evalBuffer, toReplyBuffer } from "@/lib/redis/eval-buffer";
+import {
+  appendLongContextSessionTierTermination,
+  getLongContextSessionTierKey,
+} from "@/lib/redis/long-context-session-tier";
 import { extractRequestMessages } from "@/lib/session-detail-snapshots";
 import {
   getSessionRequestArtifactByteSize,
@@ -1325,6 +1329,10 @@ export class SessionManager {
         SessionManager.SESSION_TTL,
         Date.now().toString()
       );
+      if (keyId != null) {
+        // session 范围长上下文档位与会话同生命周期：会话活动时一并续期（键不存在时为 no-op）
+        pipeline.expire(getLongContextSessionTierKey(keyId, sessionId), SessionManager.SESSION_TTL);
+      }
 
       await pipeline.exec();
     } catch (error) {
@@ -4184,6 +4192,11 @@ export class SessionManager {
       );
       pipeline.del(`session:${sessionId}:info`);
       pipeline.del(`session:${sessionId}:last_seen`);
+      if (keyId !== null) {
+        // 会话被终止：清除该会话的 session 范围长上下文档位并写入终止标记，避免复用同一
+        // session_id 时沿用，也避免终止前准入的请求迟到写回
+        appendLongContextSessionTierTermination(pipeline, keyId, sessionId);
+      }
       pipeline.del(`session:${sessionId}:concurrent_count`);
 
       // 可选：messages 和 response（如果启用了存储）

@@ -7,7 +7,7 @@ import { type ConvertedCptTable, convertCptTable } from "./cpt-convert";
  * 转换器修订号:转换逻辑变更(如 alias 展开为独立模型行)时递增,
  * 使版本指纹失配、绕过短路,强制重写整表。
  */
-const CPT_CONVERTER_REV = 1;
+const CPT_CONVERTER_REV = 11;
 
 function versionFingerprint(version: string): string {
   return `${version}+cvt${CPT_CONVERTER_REV}`;
@@ -48,7 +48,10 @@ export async function applyConvertedCloudPriceTable(
   try {
     const { processPriceTableInternal } = await import("@/actions/model-prices");
     const jsonContent = JSON.stringify(converted.models);
-    const result = await processPriceTableInternal(jsonContent, overwriteManual, "cloud");
+    // 记录本次刚由 convertCptTable 转换得到，provider 节点规则与顶层的关系可信
+    const result = await processPriceTableInternal(jsonContent, overwriteManual, "cloud", {
+      trustCptProviderNodes: true,
+    });
 
     if (!result.ok) {
       return { ok: false, error: result.error ?? "云端价格表写入失败" };
@@ -57,14 +60,36 @@ export async function applyConvertedCloudPriceTable(
       return { ok: false, error: "云端价格表写入失败：返回结果为空" };
     }
 
+    // 转换失败的模型(数据畸形)不写入:计入失败并保留原记录
+    const conversionFailures = Object.entries(converted.failures ?? {});
+    if (conversionFailures.length > 0) {
+      logger.warn("[PriceSync] Some cloud models failed conversion; keeping existing rows", {
+        failed: conversionFailures.length,
+      });
+      for (const [name, reason] of conversionFailures) {
+        if (!result.data.failed.includes(name)) {
+          result.data.failed.push(name);
+          result.data.total += 1;
+        }
+        result.data.failedReasons ??= {};
+        result.data.failedReasons[name] = `CPT_CONVERSION_FAILED: ${reason}`;
+      }
+    }
+
     // 整表切换:清理云端已不存在的非 manual 模型(含旧版价格表遗留行)
+    let cleanupSucceeded = true;
     try {
       const { deleteCloudPricesNotIn } = await import("@/repository/model-price");
-      const removed = await deleteCloudPricesNotIn(Object.keys(converted.models));
+      // 转换失败的模型(含别名)也在保留名单里,避免把它们的原价格清掉
+      const removed = await deleteCloudPricesNotIn([
+        ...Object.keys(converted.models),
+        ...Object.keys(converted.failures ?? {}),
+      ]);
       if (removed > 0) {
         logger.info("[PriceSync] Removed stale cloud price rows", { removed });
       }
     } catch (error) {
+      cleanupSucceeded = false;
       logger.warn("[PriceSync] Failed to clean up stale cloud prices", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -78,8 +103,20 @@ export async function applyConvertedCloudPriceTable(
       // 记录同步后的实际非 manual 行数:manual 冲突跳过/写入失败的模型不落库,
       // 若直接记云端全量数,版本短路的行数比对会永久失配
       const cloudRowCount = await countCloudModelPrices();
+      // 只有全部模型写入成功且旧行清理成功才记录转换器版本指纹;否则只记原始版本号,
+      // 使下次同步的版本短路失配、重试整表
+      const allWritesSucceeded = result.data.failed.length === 0 && cleanupSucceeded;
+      if (!allWritesSucceeded) {
+        logger.warn("[PriceSync] Cloud sync incomplete; next sync will retry", {
+          failed: result.data.failed.length,
+          cleanupSucceeded,
+        });
+      }
       await upsertCloudPricingCatalog({
-        version: converted.version ? versionFingerprint(converted.version) : converted.version,
+        version:
+          converted.version && allWritesSucceeded
+            ? versionFingerprint(converted.version)
+            : converted.version,
         currency: converted.currency,
         refreshedAt: converted.refreshedAt || null,
         providers: converted.providers,
@@ -116,7 +153,9 @@ export async function syncCloudPriceTableToDatabase(
   const converted = loaded.data;
 
   // 版本短路:指纹一致且数据库云端行数与上次写入一致时无需重放整表
-  if (!overwriteManual?.length && converted.version) {
+  // 有转换失败的模型时不走短路:需要走正常路径把失败报告出来并保留原记录
+  const hasConversionFailures = Object.keys(converted.failures ?? {}).length > 0;
+  if (!overwriteManual?.length && converted.version && !hasConversionFailures) {
     try {
       const [{ getCloudPricingCatalog }, { countCloudModelPrices }] = await Promise.all([
         import("@/repository/cloud-pricing-catalog"),

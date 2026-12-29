@@ -13,6 +13,11 @@ export type ResolvedPricingSource =
 
 export interface ResolvedPricing {
   resolvedModelName: string;
+  /**
+   * 命中的价格记录自身的模型名（经别名 / 大小写回退命中时与 resolvedModelName 不同）。
+   * 用作 session 档位等按计费模型聚合的稳定标识。
+   */
+  billingModelName?: string;
   resolvedPricingProviderKey: string;
   source: ResolvedPricingSource;
   priceData: ModelPriceData;
@@ -256,20 +261,48 @@ function mergePriceData(
       : { ...base };
   }
 
-  // 价格节点切换时，先清空上一 provider 遗留的明细价格字段，
-  // 再叠加当前 provider 的 pricing 节点，避免把别家 above_200k/272k
-  // 等字段残留到当前解析结果里。
+  return {
+    ...overlayProviderPricingNode(base, pricingNode),
+    pricing: base.pricing,
+    selected_pricing_provider: pricingProviderKey,
+  };
+}
+
+/** 与 cpt-convert 的 CPT_PRICE_TABLE_FORMAT 一致（避免运行时解析依赖转换器模块） */
+const CPT_PRICE_TABLE_FORMAT = "cpt-v1";
+
+/** CPT 记录里默认 provider 的按次/工具调用费用；切换 provider 节点时不沿用，节点自带时以节点为准 */
+const PROVIDER_FEE_FIELDS = [
+  "input_cost_per_request",
+  "search_context_cost_per_query",
+  "file_search_cost_per_1k_calls",
+] as const;
+
+/**
+ * 把某个 provider 的 pricing 节点叠加到模型价格上。先清空默认 provider 的明细价格
+ * （含 above_200k/272k 与转换器按 provider 生成的 long_context_pricing_tiers），
+ * 再叠加节点自身的字段，避免别家的价格残留到当前 provider。
+ * 按次/工具调用费用：CPT 转换记录（price_table_format = "cpt-v1"）的顶层费用复制自默认
+ * provider，切换节点时清空；旧版 LiteLLM 记录的顶层费用是模型级共享的，保留。
+ * 顶层 long_context_pricing 属于模型级共享配置，保留（节点自带时以节点为准）。
+ * 运行时解析与“固化为手动价格”共用，保证固化结果与运行时一致。
+ */
+export function overlayProviderPricingNode(
+  base: ModelPriceData,
+  pricingNode: Record<string, unknown>
+): ModelPriceData {
   const clearedBase: ModelPriceData = { ...base };
   for (const field of PROVIDER_DETAIL_FIELDS) {
     delete clearedBase[field];
   }
+  if (base.price_table_format === CPT_PRICE_TABLE_FORMAT) {
+    for (const field of PROVIDER_FEE_FIELDS) {
+      delete clearedBase[field];
+    }
+  }
+  delete clearedBase.long_context_pricing_tiers;
 
-  return {
-    ...clearedBase,
-    ...pricingNode,
-    pricing: base.pricing,
-    selected_pricing_provider: pricingProviderKey,
-  };
+  return { ...clearedBase, ...pricingNode } as ModelPriceData;
 }
 
 function getDetailScore(pricingNode: Record<string, unknown>): number {
@@ -286,7 +319,10 @@ function getDetailScore(pricingNode: Record<string, unknown>): number {
     return Object.keys(value).length > 0 ? score + 1 : score;
   }, 0);
 
-  return numericScore + objectScore;
+  const tiers = pricingNode.long_context_pricing_tiers;
+  const tierScore = Array.isArray(tiers) && tiers.length > 0 ? 1 : 0;
+
+  return numericScore + objectScore + tierScore;
 }
 
 function compareDetailKeys(
@@ -326,6 +362,7 @@ function resolveManualPricing(
 
   return {
     resolvedModelName: modelName ?? record.modelName,
+    billingModelName: record.modelName,
     resolvedPricingProviderKey,
     source: "local_manual",
     priceData: mergePriceData(record.priceData, null, resolvedPricingProviderKey),
@@ -346,7 +383,9 @@ function resolveFromPricingMap(
   for (const keyCandidate of keyCandidates) {
     if (keyCandidate.type !== type) continue;
     const pricingNode = pricingMap[keyCandidate.key];
-    if (!pricingNode) continue;
+    // 与 resolveCloudOfficial / resolveDetailedFallback 一致:节点自身没有可计费价格时跳过,
+    // 否则叠加清掉顶层字段后,空节点或只有倍率的节点会借兄弟节点按 $0 计费
+    if (!pricingNode || !hasValidPriceData(pricingNode as ModelPriceData)) continue;
 
     const mergedPriceData = mergePriceData(
       candidate.record.priceData,
@@ -366,6 +405,7 @@ function resolveFromPricingMap(
 
     return {
       resolvedModelName: candidate.modelName ?? candidate.record.modelName,
+      billingModelName: candidate.record.modelName,
       resolvedPricingProviderKey: keyCandidate.key,
       source,
       priceData: mergedPriceData,
@@ -407,6 +447,7 @@ function resolveCloudOfficial(candidate: ModelRecordCandidate): ResolvedPricing 
 
     return {
       resolvedModelName: candidate.modelName ?? candidate.record.modelName,
+      billingModelName: candidate.record.modelName,
       resolvedPricingProviderKey: key,
       source: "cloud_official",
       priceData: mergedPriceData,
@@ -444,6 +485,7 @@ function resolveDetailedFallback(candidate: ModelRecordCandidate): ResolvedPrici
 
     return {
       resolvedModelName: candidate.modelName ?? candidate.record.modelName,
+      billingModelName: candidate.record.modelName,
       resolvedPricingProviderKey: selectedKey,
       source: "priority_fallback",
       priceData: mergedPriceData,
@@ -472,6 +514,7 @@ function resolveTopLevel(candidate: ModelRecordCandidate): ResolvedPricing | nul
 
   return {
     resolvedModelName: candidate.modelName ?? candidate.record.modelName,
+    billingModelName: candidate.record.modelName,
     resolvedPricingProviderKey,
     source:
       candidate.record.source === "manual"

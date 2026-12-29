@@ -99,6 +99,12 @@ type harness struct {
 
 func newHarness(t *testing.T, control *fakeControl) *harness {
 	t.Helper()
+	return newHarnessWith(t, control, nil)
+}
+
+// newHarnessWith lets a test wrap the edge handler (for example with a slow client writer).
+func newHarnessWith(t *testing.T, control *fakeControl, wrap func(http.Handler) http.Handler) *harness {
+	t.Helper()
 	delegated := make(chan *http.Request, 8)
 	delegateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -129,7 +135,11 @@ func newHarness(t *testing.T, control *fakeControl) *harness {
 		Budget:    gate.NewBudget(64 << 20),
 		Logger:    logger,
 	})
-	edge := httptest.NewServer(handler)
+	var served http.Handler = handler
+	if wrap != nil {
+		served = wrap(handler)
+	}
+	edge := httptest.NewServer(served)
 	t.Cleanup(edge.Close)
 	return &harness{control: control, reporter: reporter, edge: edge, delegated: delegated}
 }

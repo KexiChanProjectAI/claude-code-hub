@@ -115,6 +115,46 @@ describe("ResponseFixer", () => {
     expect(await fixed.json()).toMatchObject({ object: "response", output: [] });
   });
 
+  test("非流式响应：完成时刻取原始响应体读完的时刻，而不是替换体被读取的时刻", async () => {
+    const { ResponseFixer } = await import("./index");
+    const { getBillingCompletedAt } = await import("../dynamic-pricing");
+
+    const session = createSession();
+    const body = '{"type":"message","content":[]}';
+    const response = new Response(body, {
+      headers: { "content-type": "application/json", "content-length": String(body.length) },
+    });
+
+    const beforeRead = Date.now();
+    const fixed = await ResponseFixer.process(session, response);
+    const afterProcess = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(await fixed.text()).toBe(body);
+
+    const billedAt = getBillingCompletedAt(session).getTime();
+    expect(billedAt).toBeGreaterThanOrEqual(beforeRead);
+    expect(billedAt).toBeLessThanOrEqual(afterProcess);
+  });
+
+  test("非流式响应：原始响应体读取失败时不记录完成时刻", async () => {
+    const { ResponseFixer } = await import("./index");
+    const { getBillingCompletedAt } = await import("../dynamic-pricing");
+
+    const session = createSession();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"type":"mess'));
+        controller.error(new Error("upstream reset"));
+      },
+    });
+    const response = new Response(stream, { headers: { "content-type": "application/json" } });
+
+    await expect(ResponseFixer.process(session, response)).rejects.toThrow("upstream reset");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const afterFailure = Date.now();
+    expect(getBillingCompletedAt(session).getTime()).toBeGreaterThanOrEqual(afterFailure);
+  });
+
   test("非流式响应：命中编码修复时应写入 specialSettings 并持久化", async () => {
     const { ResponseFixer } = await import("./index");
 

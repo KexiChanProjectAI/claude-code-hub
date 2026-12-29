@@ -114,6 +114,7 @@ import { acquireDetachedStreamLease } from "./detached-stream-budget";
 import { type DiscoveryAction, DiscoveryCoordinator } from "./discovery-coordinator";
 import { startDiscoveryLeaseHeartbeat } from "./discovery-lease-heartbeat";
 import { type DiscoveryProtocol, DiscoveryValidityParser } from "./discovery-validity";
+import { markResponseCompletedAt, shareAdmissionStickyTiers } from "./dynamic-pricing";
 import { isStandardProxyEndpointPath } from "./endpoint-family-catalog";
 import {
   type EndpointPolicy,
@@ -336,6 +337,12 @@ type LoserBillingDrainResult =
       evidenceText: string;
       endedNaturally: boolean;
       terminalSeen: boolean;
+      /**
+       * Epoch ms at which the loser's upstream response completed: when the metering
+       * evidence first became complete or the body reached EOF. Null when the drain was
+       * cut short (deadline, abort, read error) without either.
+       */
+      completedAtMs: number | null;
     };
 
 /**
@@ -395,6 +402,33 @@ function mapProviderTypeToClientFormat(providerType: Provider["providerType"]): 
 }
 
 /**
+ * When a buffered Discovery prefix already holds the complete upstream response, returns the
+ * instant it completed upstream; otherwise null. Uses the loser drain's evidence rule: the
+ * body reached EOF while buffered, or the protocol metering evidence completes within the
+ * prefix (then the response completed when the last buffered chunk arrived).
+ */
+export function resolveBufferedPrefixCompletedAtMs(params: {
+  chunks: readonly Uint8Array[];
+  providerType: Provider["providerType"];
+  bufferedChunkReceivedAtMs: number | null | undefined;
+  upstreamEndedAtMs: number | null | undefined;
+}): number | null {
+  if (params.upstreamEndedAtMs != null) return params.upstreamEndedAtMs;
+  if (params.bufferedChunkReceivedAtMs == null || params.chunks.length === 0) return null;
+  const observer = createClientAbortMeteringObserver(
+    mapProviderTypeToClientFormat(params.providerType),
+    { attachedMaxFrameBytes: LOSER_BILLING_MAX_FRAME_BYTES }
+  );
+  for (const chunk of params.chunks) {
+    if (chunk.byteLength === 0) continue;
+    const observation = observer.observe(chunk);
+    if (observation.errorSeen) return null;
+    if (observation.drainComplete) return params.bufferedChunkReceivedAtMs;
+  }
+  return null;
+}
+
+/**
  * 竞速输家只需要终态与 usage 证据，不能把完整生成文本留在后台。
  * 每个 drain 使用同一套有界协议计量器，并进入进程级加权预算；输入再长，
  * retained heap 都只由固定额度决定。
@@ -407,6 +441,14 @@ async function drainLoserBillingEvidence(options: {
   stopReason: string;
   timeoutMs: number;
   onInitialChunksConsumed?: () => void;
+  /**
+   * Epoch ms at which the last buffered initial chunk arrived from upstream. If the replayed
+   * prefix alone completes the evidence (a held candidate whose buffer already holds the
+   * terminal event), the response completed then, not at replay time.
+   */
+  initialChunksReceivedAtMs?: number | null;
+  /** Epoch ms at which the reader had already reached EOF before the drain started. */
+  upstreamEndedAtMs?: number | null;
 }): Promise<LoserBillingDrainResult> {
   const observer = createClientAbortMeteringObserver(
     mapProviderTypeToClientFormat(options.providerType),
@@ -437,6 +479,7 @@ async function drainLoserBillingEvidence(options: {
   let endedNaturally = false;
   let stopAfterEvidence = false;
   let cancelReason: Error | null = null;
+  let completedAtMs: number | null = null;
   const drainController = new AbortController();
   const upstreamSignal = options.responseController?.signal;
   const forwardUpstreamAbort = () => {
@@ -465,15 +508,19 @@ async function drainLoserBillingEvidence(options: {
   );
   drainTimer.unref?.();
 
-  const observe = (chunk: Uint8Array): void => {
+  const observe = (chunk: Uint8Array, receivedAtMs: number): void => {
     if (stopAfterEvidence || chunk.byteLength === 0) return;
     const observation = observer.observe(chunk);
     stopAfterEvidence = observation.errorSeen || observation.drainComplete;
+    if (stopAfterEvidence) completedAtMs ??= receivedAtMs;
   };
 
   try {
     try {
-      for (const chunk of options.initialChunks) observe(chunk);
+      // The held prefix may already hold the terminal event; it completed upstream when it
+      // was buffered, not now. Without a recorded instant, fall back to the replay time.
+      const initialReceivedAtMs = options.initialChunksReceivedAtMs ?? Date.now();
+      for (const chunk of options.initialChunks) observe(chunk, initialReceivedAtMs);
     } finally {
       // 计量器只保留有界文本证据；首段字节在观察后立即交还给 GC。
       options.initialChunks.length = 0;
@@ -492,9 +539,11 @@ async function drainLoserBillingEvidence(options: {
       const { value, done } = readResult;
       if (done) {
         endedNaturally = true;
+        // A held candidate whose body had already reached EOF upstream completed back then.
+        completedAtMs ??= options.upstreamEndedAtMs ?? Date.now();
         break;
       }
-      if (value) observe(value);
+      if (value) observe(value, Date.now());
     }
 
     if (stopAfterEvidence) {
@@ -528,6 +577,7 @@ async function drainLoserBillingEvidence(options: {
     evidenceText: snapshot.text,
     endedNaturally,
     terminalSeen: snapshot.terminalSeen && snapshot.protocolFailure?.verdict !== "error",
+    completedAtMs,
   };
 }
 
@@ -661,6 +711,14 @@ type StreamingHedgeAttempt = {
   gateAudit?: ProviderChainItem["streamGate"];
   /** 该 attempt 首字节到达时刻（epoch ms）；只有赢家的值会被记为 session TTFB。 */
   firstByteAt?: number | null;
+  /**
+   * Epoch ms at which the last chunk buffered by this attempt arrived from upstream. A held
+   * candidate keeps it so loser billing matches time-of-day windows by when the buffered
+   * terminal evidence arrived, not by the later drain.
+   */
+  bufferedChunkReceivedAt?: number | null;
+  /** Epoch ms at which this attempt's upstream body reached EOF while it was buffered. */
+  upstreamEndedAt?: number | null;
   /** Stable identity for routing trace and per-attempt health attribution. */
   attemptId: string;
   /** Monotonic dispatch timestamp used for client-abort threshold comparisons. */
@@ -689,6 +747,7 @@ type StreamingHedgeAttempt = {
     requestedServiceTier: string | null;
     context1mApplied: boolean;
     groupCostMultiplier: number;
+    cacheTtlResolved: CacheTtlResolved | null;
   } | null;
 };
 
@@ -837,21 +896,26 @@ async function readResponseTextUpTo(
   response: Response,
   maxBytes: number,
   onChunk?: (value: Uint8Array) => void
-): Promise<{ text: string; truncated: boolean }> {
+): Promise<{ text: string; truncated: boolean; endedAtMs: number | null }> {
   const reader = response.body?.getReader();
   if (!reader) {
-    return { text: "", truncated: false };
+    return { text: "", truncated: false, endedAtMs: null };
   }
 
   const decoder = new TextDecoder();
   const chunks: string[] = [];
   let bytesRead = 0;
   let truncated = false;
+  // Epoch ms at which the body reached EOF; null when the read was cut short.
+  let endedAtMs: number | null = null;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        endedAtMs = Date.now();
+        break;
+      }
       if (!value || value.byteLength === 0) continue;
       onChunk?.(value);
 
@@ -900,7 +964,7 @@ async function readResponseTextUpTo(
     }
   }
 
-  return { text: chunks.join(""), truncated };
+  return { text: chunks.join(""), truncated, endedAtMs };
 }
 
 export function resolveCacheTtlPreference(
@@ -2473,6 +2537,9 @@ export class ProxyForwarder {
           // 因此这里在进入成功分支前做一次强信号检测：仅当 body 看起来是完整 HTML 文档时才视为错误。
           let inspectedText: string | undefined;
           let inspectedTruncated = false;
+          // When inspection read this attempt's whole body, the upstream response completed at
+          // that EOF; billing time-of-day windows must use it, not the later handler read.
+          let inspectedEndedAtMs: number | null = null;
           // Replay owner 的 buffered JSON 必须在提交前完整验证，确保 malformed body 能进入
           // 现有 provider fallback，且不会被 ResponseHandler 持久化为 completed Replay。
           const shouldStrictValidateReplayJson = isJson && session.replayState?.role === "owner";
@@ -2502,6 +2569,7 @@ export class ProxyForwarder {
               response = validation.response;
               inspectedText = validation.text;
               replayJsonValidationExceededLimit = validation.exceededLimit;
+              inspectedEndedAtMs = validation.endedAtMs;
               if (validation.exceededLimit) releaseReplayOwnership(session);
             }
           } else if (shouldInspectBody) {
@@ -2517,6 +2585,7 @@ export class ProxyForwarder {
             );
             inspectedText = inspected.text;
             inspectedTruncated = inspected.truncated;
+            inspectedEndedAtMs = inspected.truncated ? null : inspected.endedAtMs;
           }
 
           if (inspectedText !== undefined) {
@@ -2663,6 +2732,10 @@ export class ProxyForwarder {
             shouldAccountCircuitBreaker,
             response,
           });
+          // Accepted attempt only: failed or discarded attempts never reach this point.
+          if (inspectedEndedAtMs !== null) {
+            markResponseCompletedAt(session, inspectedEndedAtMs);
+          }
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
           lastError = error as Error;
@@ -6005,6 +6078,8 @@ export class ProxyForwarder {
           allContent: drain.evidenceText,
           drainComplete: drain.endedNaturally || drain.terminalSeen,
           billingContext: attempt.billingSnapshot ?? undefined,
+          // 以上游完成时刻匹配分时窗口；排空未见终态时取排空结束时刻，而非之后异步查价完成的时刻
+          completedAtMs: drain.completedAtMs ?? Date.now(),
         });
       })()
         .catch((billingError) => {
@@ -6746,6 +6821,7 @@ export class ProxyForwarder {
                 typeof loserRequest.service_tier === "string" ? loserRequest.service_tier : null,
               context1mApplied: session.getContext1mApplied(),
               groupCostMultiplier: session.getGroupCostMultiplier(),
+              cacheTtlResolved: session.getCacheTtlResolved(),
             };
           }
         }
@@ -7479,6 +7555,8 @@ export class ProxyForwarder {
             reader,
             initialChunks: prefix.chunks,
             onInitialChunksConsumed: () => prefix.lease?.release(),
+            initialChunksReceivedAtMs: attempt.bufferedChunkReceivedAt ?? null,
+            upstreamEndedAtMs: attempt.upstreamEndedAt ?? null,
             providerType: attempt.provider.providerType,
             responseController: controller,
             stopReason: "discovery_loser_drain",
@@ -7510,6 +7588,7 @@ export class ProxyForwarder {
               drainComplete: true,
               requireUsage: true,
               billingContext: attempt.billingSnapshot ?? undefined,
+              completedAtMs: drain.completedAtMs ?? Date.now(),
             });
           }
         } finally {
@@ -7795,6 +7874,7 @@ export class ProxyForwarder {
                   typeof loserRequest.service_tier === "string" ? loserRequest.service_tier : null,
                 context1mApplied: session.getContext1mApplied(),
                 groupCostMultiplier: session.getGroupCostMultiplier(),
+                cacheTtlResolved: session.getCacheTtlResolved(),
               };
             }
           }
@@ -7900,6 +7980,16 @@ export class ProxyForwarder {
       });
       leaseTransferred = true;
       const prefix = attempt.chunks.takeOwned();
+      // A held candidate may have buffered the complete response long before promotion. Bill
+      // time-of-day windows by when it completed upstream, not by the later replay through the
+      // response handler (which only records "now" when nothing was marked first).
+      const prefixCompletedAtMs = resolveBufferedPrefixCompletedAtMs({
+        chunks: prefix.chunks,
+        providerType: attempt.provider.providerType,
+        bufferedChunkReceivedAtMs: attempt.bufferedChunkReceivedAt,
+        upstreamEndedAtMs: attempt.upstreamEndedAt,
+      });
+      if (prefixCompletedAtMs !== null) markResponseCompletedAt(session, prefixCompletedAtMs);
       resolveResult?.({
         response: new Response(
           ProxyForwarder.buildBufferedPrefixStream(prefix.chunks, attempt.reader, prefix.lease),
@@ -8379,8 +8469,10 @@ export class ProxyForwarder {
           attempt.reader = response.body.getReader();
           while (!committed && !settled && attempt.pending) {
             const item = await attempt.reader.read();
+            const receivedAt = Date.now();
             if (attempt.readerTransferred || committed || settled || !attempt.pending) return;
             if (item.done) {
+              attempt.upstreamEndedAt ??= receivedAt;
               // A ready candidate may have reached EOF while waiting for a
               // higher-priority attempt. Its buffered prefix remains a valid
               // response and must stay promotable.
@@ -8410,6 +8502,7 @@ export class ProxyForwarder {
             if (validity && (validity.error || (validity.terminal && !validity.ready)))
               throw new ProxyError("Invalid upstream discovery response", 502);
             attempt.chunks.append(item.value);
+            attempt.bufferedChunkReceivedAt = receivedAt;
             if (discoveryPrecommitActive && !validity?.ready) continue;
             attempt.parser = null;
             attempt.chunks.finishParsing();
@@ -9671,6 +9764,7 @@ export class ProxyForwarder {
     shadow.sessionId = null;
     shadow.messageContext = null;
     shadow.setProvider(provider);
+    shareAdmissionStickyTiers(session, shadow);
 
     return shadow;
   }
@@ -9870,10 +9964,16 @@ export class ProxyForwarder {
   private static async bufferReplayJsonResponse(
     response: Response,
     maxBytes: number
-  ): Promise<{ response: Response; text: string | undefined; exceededLimit: boolean }> {
+  ): Promise<{
+    response: Response;
+    text: string | undefined;
+    exceededLimit: boolean;
+    /** Epoch ms at which the upstream body reached EOF; null when it exceeded the limit. */
+    endedAtMs: number | null;
+  }> {
     const reader = response.body?.getReader();
     if (!reader) {
-      return { response, text: "", exceededLimit: false };
+      return { response, text: "", exceededLimit: false, endedAtMs: null };
     }
 
     const chunks = new BufferedByteChunks();
@@ -9881,6 +9981,7 @@ export class ProxyForwarder {
     while (true) {
       const { done, value } = await reader.read();
       if (done) {
+        const endedAtMs = Date.now();
         reader.releaseLock();
         const body = concatChunks(chunks.take()) ?? new Uint8Array(0);
         return {
@@ -9891,6 +9992,7 @@ export class ProxyForwarder {
           }),
           text: new TextDecoder().decode(body),
           exceededLimit: false,
+          endedAtMs,
         };
       }
       if (!value || value.byteLength === 0) continue;
@@ -9906,6 +10008,7 @@ export class ProxyForwarder {
           }),
           text: undefined,
           exceededLimit: true,
+          endedAtMs: null,
         };
       }
       chunks.append(value);

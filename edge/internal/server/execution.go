@@ -456,6 +456,10 @@ func (e *execution) handleNonStream(ctx context.Context, step *contract.Executio
 	if err != nil {
 		return attemptResult{event: e.failureEvent(e.classifyAttemptError(ctx, err, false), timers, opResults)}
 	}
+	// The upstream body has been fully read here. Stamp completion now, before the
+	// suspect review round trip and the client write: the control plane bills
+	// time-of-day windows by this instant.
+	endedAt := time.Now()
 	if len(data) > 0 {
 		timers.markFirstByte()
 	}
@@ -536,7 +540,7 @@ func (e *execution) handleNonStream(ctx context.Context, step *contract.Executio
 			Timing: contract.WinnerTiming{
 				DispatchedAtMs:  dispatched.UnixMilli(),
 				FirstByteAtMs:   msPtr(firstByte),
-				EndedAtMs:       time.Now().UnixMilli(),
+				EndedAtMs:       endedAt.UnixMilli(),
 				HealthElapsedMs: time.Since(dispatched).Milliseconds(),
 			},
 			BytesToClient: int64(written),

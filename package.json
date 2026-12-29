@@ -23,6 +23,7 @@
     "test:integration:provider-batch-ledger": "vitest run --config tests/configs/provider-batch-ledger-postgres.config.mts --configLoader bundle",
     "test:coverage": "vitest run --coverage --configLoader bundle",
     "test:coverage:logs-sessionid-time-filter": "vitest run --config tests/configs/logs-sessionid-time-filter.config.mts --coverage --configLoader bundle",
+    "test:coverage:dynamic-pricing": "vitest run --config tests/configs/dynamic-pricing.config.mts --coverage --configLoader bundle",
     "test:coverage:codex-session-id-completer": "vitest run --config tests/configs/codex-session-id-completer.config.mts --coverage --configLoader bundle",
     "test:coverage:thinking-signature-rectifier": "vitest run --config tests/configs/thinking-signature-rectifier.config.mts --coverage --configLoader bundle",
     "test:coverage:thinking-effort-conflict-rectifier": "vitest run --config tests/configs/thinking-effort-conflict-rectifier.config.mts --coverage --configLoader bundle",
