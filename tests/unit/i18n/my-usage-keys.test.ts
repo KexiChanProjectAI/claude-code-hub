@@ -37,13 +37,13 @@ type MyUsageMessages = Record<string, unknown> & {
   header?: Record<string, unknown>;
 };
 
-function getHeaderDocumentation(data: Record<string, unknown>) {
+function getHeaderUsageHelp(data: Record<string, unknown>) {
   const header = (data as MyUsageMessages).header;
   if (header === null || typeof header !== "object" || Array.isArray(header)) {
     return undefined;
   }
 
-  return header.documentation;
+  return header.usageHelp;
 }
 
 describe("myUsage.json locale key parity", () => {
@@ -53,11 +53,11 @@ describe("myUsage.json locale key parity", () => {
     });
   }
 
-  it("defines a documentation label for the readonly usage header", () => {
+  it("defines a usage help label for the readonly usage header", () => {
     for (const [locale, data] of Object.entries(locales)) {
-      const documentation = getHeaderDocumentation(data);
-      expect(typeof documentation, `${locale} header.documentation`).toBe("string");
-      expect((documentation as string).trim(), `${locale} header.documentation`).not.toBe("");
+      const usageHelp = getHeaderUsageHelp(data);
+      expect(typeof usageHelp, `${locale} header.usageHelp`).toBe("string");
+      expect((usageHelp as string).trim(), `${locale} header.usageHelp`).not.toBe("");
     }
   });
 });

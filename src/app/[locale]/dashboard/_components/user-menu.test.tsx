@@ -27,7 +27,7 @@ vi.mock("@/i18n/routing", () => ({
 const messages = {
   dashboard: {
     nav: {
-      documentation: "Docs",
+      usageHelp: "Help",
       logout: "Logout",
     },
   },
@@ -50,7 +50,7 @@ describe("UserMenu", () => {
     container.remove();
   });
 
-  it("keeps a usage documentation entry in the user control area", () => {
+  it("keeps a usage help entry in the user control area", () => {
     act(() => {
       root.render(
         <NextIntlClientProvider locale="en" messages={messages} timeZone="UTC">
@@ -59,9 +59,9 @@ describe("UserMenu", () => {
       );
     });
 
-    const docsLink = container.querySelector('a[href="/usage-doc"][aria-label="Docs"]');
+    const helpLink = container.querySelector('a[href="/help"][aria-label="Help"]');
 
-    expect(docsLink).not.toBeNull();
-    expect(docsLink?.getAttribute("title")).toBe("Docs");
+    expect(helpLink).not.toBeNull();
+    expect(helpLink?.getAttribute("title")).toBe("Help");
   });
 });

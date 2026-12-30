@@ -16,7 +16,6 @@ import providers from "./providers.json";
 import quota from "./quota.json";
 import settings from "./settings";
 import ui from "./ui.json";
-import usage from "./usage.json";
 import usageHelp from "./usageHelp.json";
 import users from "./users.json";
 import validation from "./validation.json";
@@ -39,7 +38,6 @@ export default {
   myUsage,
   settings,
   ui,
-  usage,
   usageHelp,
   users,
   validation,

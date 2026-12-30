@@ -64,13 +64,14 @@ describe("MyUsageHeader", () => {
     });
   }
 
-  it("renders a visible usage documentation entry for readonly users", () => {
+  it("renders a visible usage help entry for readonly users", () => {
     renderHeader();
 
-    const docsLink = container.querySelector('a[href="/usage-doc"]');
+    expect(container.querySelector('a[href="/usage-doc"]')).toBeNull();
+    const helpLink = container.querySelector('a[href="/help"]');
 
-    expect(docsLink).not.toBeNull();
-    expect(docsLink?.textContent).toContain("Usage Docs");
+    expect(helpLink).not.toBeNull();
+    expect(helpLink?.textContent).toContain("Help");
     expect(container.textContent).toContain("Welcome, Ada");
   });
 });

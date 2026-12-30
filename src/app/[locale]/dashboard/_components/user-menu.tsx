@@ -1,6 +1,6 @@
 "use client";
 
-import { BookOpen, LogOut } from "lucide-react";
+import { LifeBuoy, LogOut } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -51,11 +51,11 @@ export function UserMenu({ user }: UserMenuProps) {
         variant="ghost"
         size="icon"
         className="h-9 w-9 rounded-full transition-all duration-200"
-        title={t("documentation")}
-        aria-label={t("documentation")}
+        title={t("usageHelp")}
+        aria-label={t("usageHelp")}
       >
-        <Link href="/usage-doc">
-          <BookOpen className="h-4 w-4" />
+        <Link href="/help">
+          <LifeBuoy className="h-4 w-4" />
         </Link>
       </Button>
       <Button

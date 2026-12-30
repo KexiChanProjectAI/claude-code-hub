@@ -77,7 +77,6 @@ The middleware (`src/middleware.ts`) integrates:
 
 These paths don't require authentication:
 - `/[locale]/login`
-- `/[locale]/usage-doc`
 - `/api/auth/login`
 - `/api/auth/logout`
 

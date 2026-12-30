@@ -1,6 +1,6 @@
 "use client";
 
-import { BookOpen, Boxes, LifeBuoy, LogOut } from "lucide-react";
+import { Boxes, LifeBuoy, LogOut } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Link, useRouter } from "@/i18n/routing";
@@ -47,21 +47,15 @@ export function MyUsageHeader({ onLogout, keyName, userName }: MyUsageHeaderProp
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <Button asChild variant="outline" size="sm" className="gap-2">
-          <Link href="/usage-doc">
-            <BookOpen className="h-4 w-4" />
-            {t("documentation")}
+          <Link href="/help">
+            <LifeBuoy className="h-4 w-4" />
+            {t("usageHelp")}
           </Link>
         </Button>
         <Button asChild variant="outline" size="sm" className="gap-2">
           <Link href="/models">
             <Boxes className="h-4 w-4" />
             {t("modelCatalog")}
-          </Link>
-        </Button>
-        <Button asChild variant="outline" size="sm" className="gap-2">
-          <Link href="/help">
-            <LifeBuoy className="h-4 w-4" />
-            {t("usageHelp")}
           </Link>
         </Button>
         <Button variant="outline" size="sm" onClick={handleLogout} className="gap-2">

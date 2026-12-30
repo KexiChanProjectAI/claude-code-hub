@@ -18,7 +18,6 @@ export async function DashboardHeader({ session, locale }: DashboardHeaderProps)
   const t = await getTranslations({ locale, namespace: "dashboard.nav" });
   const isAdmin = session?.user.role === "admin";
   const canUseDashboard = !!session && (isAdmin || session.key.canLoginWebUi);
-  const documentationItem = { href: "/usage-doc", label: t("documentation") };
   const modelsItem = { href: "/models", label: t("models") };
   const usageHelpItem = { href: "/help", label: t("usageHelp") };
 
@@ -32,7 +31,6 @@ export async function DashboardHeader({ session, locale }: DashboardHeaderProps)
       ? [{ href: "/dashboard/quotas", label: t("quotasManagement") }]
       : [{ href: "/dashboard/my-quota", label: t("myQuota") }]),
     { href: "/dashboard/users", label: t("userManagement") },
-    documentationItem,
     usageHelpItem,
     modelsItem,
     { href: "/settings", label: t("systemSettings"), adminOnly: true },
@@ -40,7 +38,7 @@ export async function DashboardHeader({ session, locale }: DashboardHeaderProps)
 
   const items =
     session && !canUseDashboard
-      ? [documentationItem, usageHelpItem, modelsItem]
+      ? [usageHelpItem, modelsItem]
       : NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
 
   return (

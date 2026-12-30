@@ -829,18 +829,18 @@ print_success_message() {
         echo ""
     fi
 
-    echo -e "${BLUE}Usage Documentation:${NC}"
+    echo -e "${BLUE}Usage Help (sign in first):${NC}"
     if [[ "$ENABLE_CADDY" == true ]] && [[ -n "$DOMAIN_ARG" ]]; then
-        echo -e "   Chinese: ${GREEN}https://${DOMAIN_ARG}/zh-CN/usage-doc${NC}"
-        echo -e "   English: ${GREEN}https://${DOMAIN_ARG}/en-US/usage-doc${NC}"
+        echo -e "   Chinese: ${GREEN}https://${DOMAIN_ARG}/zh-CN/help${NC}"
+        echo -e "   English: ${GREEN}https://${DOMAIN_ARG}/en-US/help${NC}"
     else
         local first_addr="${addresses[0]}"
         local port_suffix=""
         if [[ "$ENABLE_CADDY" != true ]]; then
             port_suffix=":${APP_PORT}"
         fi
-        echo -e "   Chinese: ${GREEN}http://${first_addr}${port_suffix}/zh-CN/usage-doc${NC}"
-        echo -e "   English: ${GREEN}http://${first_addr}${port_suffix}/en-US/usage-doc${NC}"
+        echo -e "   Chinese: ${GREEN}http://${first_addr}${port_suffix}/zh-CN/help${NC}"
+        echo -e "   English: ${GREEN}http://${first_addr}${port_suffix}/en-US/help${NC}"
     fi
     echo ""
     echo -e "${BLUE}Useful Commands:${NC}"

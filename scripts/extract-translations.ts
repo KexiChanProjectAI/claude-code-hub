@@ -45,7 +45,6 @@ const NAMESPACE_MAP: Record<string, string> = {
   "/login/": "auth",
   "/dashboard/": "dashboard",
   "/settings/": "settings",
-  "/usage-doc/": "usage",
   "page.tsx": "common",
 };
 

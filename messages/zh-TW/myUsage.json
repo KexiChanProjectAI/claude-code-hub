@@ -2,7 +2,6 @@
   "header": {
     "title": "我的使用量",
     "welcome": "歡迎，{name}",
-    "documentation": "使用說明",
     "modelCatalog": "模型目錄",
     "usageHelp": "使用幫助",
     "logout": "登出",

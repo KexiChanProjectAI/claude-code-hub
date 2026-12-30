@@ -2,7 +2,6 @@
   "header": {
     "title": "My Usage",
     "welcome": "Welcome, {name}",
-    "documentation": "Usage Docs",
     "modelCatalog": "Model Catalog",
     "usageHelp": "Help",
     "logout": "Logout",

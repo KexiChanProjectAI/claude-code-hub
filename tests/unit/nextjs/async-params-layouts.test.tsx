@@ -50,35 +50,17 @@ describe("Next.js async params compatibility", () => {
     intlServerMocks.getTranslations.mockClear();
   });
 
-  test("usage-doc generateMetadata awaits params before reading locale", async () => {
-    const { generateMetadata } = await import("@/app/[locale]/usage-doc/layout");
+  test("help generateMetadata awaits params before reading locale", async () => {
+    const { generateMetadata } = await import("@/app/[locale]/help/layout");
 
     const metadata = await generateMetadata({
       params: makeAsyncParams("en") as unknown as Promise<{ locale: string }>,
     });
 
     expect(metadata).toEqual({
-      title: "usage.pageTitle.en",
-      description: "usage.pageDescription.en",
+      title: "usageHelp.pageTitle.en",
+      description: "usageHelp.pageDescription.en",
     });
-  });
-
-  test("UsageDocLayout awaits params before reading locale (session/no-session branches)", async () => {
-    const UsageDocLayoutModule = await import("@/app/[locale]/usage-doc/layout");
-
-    authMocks.getSession.mockResolvedValueOnce(null);
-    const noSession = await UsageDocLayoutModule.default({
-      children: <div />,
-      params: makeAsyncParams("en") as unknown as Promise<{ locale: string }>,
-    });
-    expect(noSession).toBeTruthy();
-
-    authMocks.getSession.mockResolvedValueOnce({} as never);
-    const hasSession = await UsageDocLayoutModule.default({
-      children: <div />,
-      params: makeAsyncParams("en") as unknown as Promise<{ locale: string }>,
-    });
-    expect(hasSession).toBeTruthy();
   });
 
   test("big-screen generateMetadata awaits params before reading locale", async () => {

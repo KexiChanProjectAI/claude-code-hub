@@ -2,7 +2,6 @@
   "header": {
     "title": "Мои расходы",
     "welcome": "Добро пожаловать, {name}",
-    "documentation": "Документация",
     "modelCatalog": "Каталог моделей",
     "usageHelp": "Справка",
     "logout": "Выйти",

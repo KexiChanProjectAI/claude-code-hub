@@ -793,10 +793,10 @@ function Show-SuccessMessage {
         Write-Host ""
     }
     
-    Write-Host "Usage Documentation:" -ForegroundColor Blue
+    Write-Host "Usage Help (sign in first):" -ForegroundColor Blue
     if ($script:ENABLE_CADDY -and $script:DOMAIN_ARG) {
-        Write-Host "   Chinese: https://$($script:DOMAIN_ARG)/zh-CN/usage-doc" -ForegroundColor Green
-        Write-Host "   English: https://$($script:DOMAIN_ARG)/en-US/usage-doc" -ForegroundColor Green
+        Write-Host "   Chinese: https://$($script:DOMAIN_ARG)/zh-CN/help" -ForegroundColor Green
+        Write-Host "   English: https://$($script:DOMAIN_ARG)/en-US/help" -ForegroundColor Green
     }
     else {
         $firstAddr = $addresses[0]
@@ -804,8 +804,8 @@ function Show-SuccessMessage {
         if (-not $script:ENABLE_CADDY) {
             $portSuffix = ":$($script:APP_PORT)"
         }
-        Write-Host "   Chinese: http://${firstAddr}${portSuffix}/zh-CN/usage-doc" -ForegroundColor Green
-        Write-Host "   English: http://${firstAddr}${portSuffix}/en-US/usage-doc" -ForegroundColor Green
+        Write-Host "   Chinese: http://${firstAddr}${portSuffix}/zh-CN/help" -ForegroundColor Green
+        Write-Host "   English: http://${firstAddr}${portSuffix}/en-US/help" -ForegroundColor Green
     }
     Write-Host ""
     
