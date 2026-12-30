@@ -376,6 +376,7 @@ export function toSystemSettings(dbSettings: any): SystemSettings {
     cacheEffectivenessEnabled: dbSettings?.cacheEffectivenessEnabled ?? null,
     enableMemoryAdmission: dbSettings?.enableMemoryAdmission ?? false,
     agentCatalogNotes: dbSettings?.agentCatalogNotes ?? null,
+    usageHelpMarkdown: dbSettings?.usageHelpMarkdown ?? null,
     createdAt: dbSettings?.createdAt ? new Date(dbSettings.createdAt) : new Date(),
     updatedAt: dbSettings?.updatedAt ? new Date(dbSettings.updatedAt) : new Date(),
   };

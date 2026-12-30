@@ -13,6 +13,7 @@ import {
   Gauge,
   Globe,
   Hourglass,
+  LifeBuoy,
   MapPin,
   MemoryStick,
   Network,
@@ -136,6 +137,7 @@ interface SystemSettingsFormProps {
     | "ipGeoLookupEnabled"
     | "ipExtractionConfig"
     | "agentCatalogNotes"
+    | "usageHelpMarkdown"
   >;
 }
 
@@ -324,6 +326,9 @@ export function SystemSettingsForm({
   const [agentCatalogNotes, setAgentCatalogNotes] = useState<string>(
     initialSettings.agentCatalogNotes ?? ""
   );
+  const [usageHelpMarkdown, setUsageHelpMarkdown] = useState<string>(
+    initialSettings.usageHelpMarkdown ?? ""
+  );
   const [isPending, startTransition] = useTransition();
   const [responseFixerOpen, setResponseFixerOpen] = useState(false);
   const [quotaLeaseOpen, setQuotaLeaseOpen] = useState(false);
@@ -508,6 +513,7 @@ export function SystemSettingsForm({
         ipGeoLookupEnabled,
         ipExtractionConfig: ipExtractionConfigToSave,
         agentCatalogNotes: agentCatalogNotes.trim() ? agentCatalogNotes : null,
+        usageHelpMarkdown: usageHelpMarkdown.trim() ? usageHelpMarkdown : null,
       });
 
       if (!result.ok) {
@@ -595,6 +601,7 @@ export function SystemSettingsForm({
           formatIpExtractionConfig(result.data.ipExtractionConfig ?? DEFAULT_IP_EXTRACTION_CONFIG)
         );
         setAgentCatalogNotes(result.data.agentCatalogNotes ?? "");
+        setUsageHelpMarkdown(result.data.usageHelpMarkdown ?? "");
       }
 
       toast.success(t("configUpdated"));
@@ -1976,6 +1983,34 @@ export function SystemSettingsForm({
             disabled={isPending}
             rows={10}
             maxLength={20000}
+            spellCheck={false}
+            className={`${inputClassName} font-mono text-xs`}
+          />
+        </div>
+      </div>
+
+      {/* Usage help page content */}
+      <div className="p-4 rounded-xl bg-white/[0.02] border border-white/5 hover:bg-white/[0.04] transition-colors space-y-3">
+        <div className="flex items-start gap-3">
+          <div className="w-8 h-8 flex items-center justify-center rounded-lg bg-sky-500/10 text-sky-400 shrink-0">
+            <LifeBuoy className="h-4 w-4" />
+          </div>
+          <div>
+            <Label htmlFor="usage-help-markdown" className="text-sm font-medium text-foreground">
+              {t("usageHelpMarkdown")}
+            </Label>
+            <p className="text-xs text-muted-foreground mt-0.5">{t("usageHelpMarkdownDesc")}</p>
+          </div>
+        </div>
+        <div className="pl-11">
+          <Textarea
+            id="usage-help-markdown"
+            value={usageHelpMarkdown}
+            onChange={(event) => setUsageHelpMarkdown(event.target.value)}
+            placeholder={t("usageHelpMarkdownPlaceholder")}
+            disabled={isPending}
+            rows={16}
+            maxLength={100000}
             spellCheck={false}
             className={`${inputClassName} font-mono text-xs`}
           />

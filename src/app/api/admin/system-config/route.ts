@@ -116,6 +116,7 @@ export async function POST(req: Request) {
       edgeExecutionEnabled: validated.edgeExecutionEnabled,
       enableMemoryAdmission: validated.enableMemoryAdmission,
       agentCatalogNotes: validated.agentCatalogNotes,
+      usageHelpMarkdown: validated.usageHelpMarkdown,
       enableCodexSessionIdCompletion: validated.enableCodexSessionIdCompletion,
       enableClaudeMetadataUserIdInjection: validated.enableClaudeMetadataUserIdInjection,
       enableResponseFixer: validated.enableResponseFixer,

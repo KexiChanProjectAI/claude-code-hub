@@ -130,6 +130,54 @@ describe("SystemSettings missing-column compatibility", () => {
     expect(result.agentCatalogNotes).toBeNull();
   });
 
+  test("preserves agent catalog notes when only the usage help column is absent", async () => {
+    vi.resetModules();
+    mockDatabase(
+      vi.fn((selection: Record<string, unknown>) =>
+        "usageHelpMarkdown" in selection
+          ? queryRows([], { code: "42703" })
+          : queryRows([{ ...row, agentCatalogNotes: "## Notes" }])
+      )
+    );
+    const { getSystemSettings } = await import("@/repository/system-config");
+    const result = await getSystemSettings();
+    expect(result.agentCatalogNotes).toBe("## Notes");
+    expect(result.usageHelpMarkdown).toBeNull();
+  });
+
+  test("reads and normalizes usage help markdown", async () => {
+    vi.resetModules();
+    let written: Record<string, unknown> = {};
+    const update = vi.fn(() => {
+      const query = {
+        set: vi.fn((input: Record<string, unknown>) => {
+          written = input;
+          return query;
+        }),
+        where: vi.fn(() => query),
+        returning: vi.fn(() => Promise.resolve([{ ...row, ...written }])),
+      };
+      return query;
+    });
+    mockDatabase(
+      vi.fn(() => queryRows([{ ...row, usageHelpMarkdown: "# Help" }])),
+      update
+    );
+    const { getSystemSettings, updateSystemSettings } = await import("@/repository/system-config");
+    expect((await getSystemSettings()).usageHelpMarkdown).toBe("# Help");
+
+    const saved = await updateSystemSettings({ usageHelpMarkdown: "# Getting started\n" });
+    expect(written.usageHelpMarkdown).toBe("# Getting started\n");
+    expect(saved.usageHelpMarkdown).toBe("# Getting started\n");
+
+    const cleared = await updateSystemSettings({ usageHelpMarkdown: " \n " });
+    expect(written.usageHelpMarkdown).toBeNull();
+    expect(cleared.usageHelpMarkdown).toBeNull();
+
+    await updateSystemSettings({ siteTitle: "Untouched help" });
+    expect("usageHelpMarkdown" in written).toBe(false);
+  });
+
   test("reports a migration requirement when no writable schema remains", async () => {
     vi.resetModules();
     const update = vi.fn(() => {

@@ -1,0 +1,7 @@
+{
+  "pageTitle": "使用幫助",
+  "pageDescription": "由本站管理員發布的使用說明與常見問題。",
+  "empty": "管理員尚未發布使用幫助。",
+  "emptyAdmin": "尚未填寫使用幫助，可在系統設定中以 Markdown 撰寫。",
+  "edit": "編輯使用幫助"
+}

@@ -182,6 +182,9 @@ export interface SystemSettings {
   // 模型目录附加文档（Markdown；null = 未设置）
   agentCatalogNotes: string | null;
 
+  // 使用帮助页面正文（Markdown；null = 未设置）
+  usageHelpMarkdown: string | null;
+
   /** Bounded streaming Discovery settings. */
   discoveryEnabled: boolean;
   discoveryConcurrency: number;
@@ -337,4 +340,7 @@ export interface UpdateSystemSettingsInput {
 
   // 模型目录附加文档（可选；null 或空字符串 = 清除）
   agentCatalogNotes?: string | null;
+
+  // 使用帮助页面正文（可选；null 或空白字符串 = 清除）
+  usageHelpMarkdown?: string | null;
 }

@@ -1,0 +1,7 @@
+{
+  "pageTitle": "使用帮助",
+  "pageDescription": "由本站管理员发布的使用说明与常见问题。",
+  "empty": "管理员尚未发布使用帮助。",
+  "emptyAdmin": "尚未填写使用帮助，可在系统设置中用 Markdown 编写。",
+  "edit": "编辑使用帮助"
+}

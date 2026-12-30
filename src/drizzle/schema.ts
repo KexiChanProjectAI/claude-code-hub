@@ -1199,6 +1199,10 @@ export const systemSettings = pgTable('system_settings', {
   // 管理员撰写，附加在 /v1/models/catalog 的 LLM 可读输出与 /models 页面末尾
   agentCatalogNotes: text('agent_catalog_notes'),
 
+  // 使用帮助页面正文（Markdown，可空）
+  // 管理员撰写，渲染在 /help 页面，任何能登录的 key 均可查看
+  usageHelpMarkdown: text('usage_help_markdown'),
+
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow(),
 }, (table) => ({

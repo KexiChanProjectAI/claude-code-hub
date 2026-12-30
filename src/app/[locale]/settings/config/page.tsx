@@ -76,6 +76,7 @@ async function SettingsConfigContent({ locale }: { locale: string }) {
             enableHighConcurrencyMode: settings.enableHighConcurrencyMode,
             enableMemoryAdmission: settings.enableMemoryAdmission,
             agentCatalogNotes: settings.agentCatalogNotes,
+            usageHelpMarkdown: settings.usageHelpMarkdown,
             interceptAnthropicWarmupRequests: settings.interceptAnthropicWarmupRequests,
             enableThinkingSignatureRectifier: settings.enableThinkingSignatureRectifier,
             enableThinkingBudgetRectifier: settings.enableThinkingBudgetRectifier,

@@ -4,6 +4,7 @@
     "welcome": "Добро пожаловать, {name}",
     "documentation": "Документация",
     "modelCatalog": "Каталог моделей",
+    "usageHelp": "Справка",
     "logout": "Выйти",
     "keyLabel": "Ключ",
     "userLabel": "Пользователь",

@@ -95,6 +95,7 @@ describe("DashboardHeader", () => {
     );
 
     expect(html).toContain('href="/usage-doc"');
+    expect(html).toContain('href="/help"');
     expect(html).not.toContain('href="/dashboard/logs"');
     expect(html).not.toContain('href="/dashboard/users"');
   });
@@ -107,5 +108,6 @@ describe("DashboardHeader", () => {
     expect(html).toContain('href="/dashboard/logs"');
     expect(html).toContain('href="/dashboard/my-quota"');
     expect(html).toContain('href="/usage-doc"');
+    expect(html).toContain('href="/help"');
   });
 });

@@ -1401,6 +1401,12 @@ export const UpdateSystemSettingsSchema = z
       .max(20000, { message: "模型目录附加文档不能超过 20000 个字符" })
       .nullable()
       .optional(),
+    // 使用帮助页面正文（可选；Markdown，null 或空白字符串 = 清除）
+    usageHelpMarkdown: z
+      .string()
+      .max(100000, { message: "使用帮助内容不能超过 100000 个字符" })
+      .nullable()
+      .optional(),
     // F2 Replay 响应缓存与复用（可选；null = 跟随环境变量）
     replayEnabled: z.boolean().nullable().optional(),
     // F2 Replay 完成 payload 可重放窗口(分钟)

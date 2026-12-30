@@ -123,6 +123,7 @@ export async function saveSystemSettings(formData: {
   cacheEffectivenessEnabled?: boolean | null;
   enableMemoryAdmission?: boolean;
   agentCatalogNotes?: string | null;
+  usageHelpMarkdown?: string | null;
   enableCodexSessionIdCompletion?: boolean;
   enableClaudeMetadataUserIdInjection?: boolean;
   enableResponseFixer?: boolean;
@@ -221,6 +222,7 @@ export async function saveSystemSettings(formData: {
       cacheEffectivenessEnabled: validated.cacheEffectivenessEnabled,
       enableMemoryAdmission: validated.enableMemoryAdmission,
       agentCatalogNotes: validated.agentCatalogNotes,
+      usageHelpMarkdown: validated.usageHelpMarkdown,
       enableCodexSessionIdCompletion: validated.enableCodexSessionIdCompletion,
       enableClaudeMetadataUserIdInjection: validated.enableClaudeMetadataUserIdInjection,
       enableResponseFixer: validated.enableResponseFixer,

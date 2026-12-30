@@ -20,6 +20,7 @@ export async function DashboardHeader({ session, locale }: DashboardHeaderProps)
   const canUseDashboard = !!session && (isAdmin || session.key.canLoginWebUi);
   const documentationItem = { href: "/usage-doc", label: t("documentation") };
   const modelsItem = { href: "/models", label: t("models") };
+  const usageHelpItem = { href: "/help", label: t("usageHelp") };
 
   const NAV_ITEMS: (DashboardNavItem & { adminOnly?: boolean })[] = [
     { href: "/dashboard", label: t("dashboard") },
@@ -32,13 +33,14 @@ export async function DashboardHeader({ session, locale }: DashboardHeaderProps)
       : [{ href: "/dashboard/my-quota", label: t("myQuota") }]),
     { href: "/dashboard/users", label: t("userManagement") },
     documentationItem,
+    usageHelpItem,
     modelsItem,
     { href: "/settings", label: t("systemSettings"), adminOnly: true },
   ];
 
   const items =
     session && !canUseDashboard
-      ? [documentationItem, modelsItem]
+      ? [documentationItem, usageHelpItem, modelsItem]
       : NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
 
   return (

@@ -128,6 +128,7 @@
     "react-syntax-highlighter": "^16.1.2",
     "recharts": "^3.10.1",
     "rehype-sanitize": "^6.0.0",
+    "remark-gfm": "^4.0.1",
     "safe-regex": "^2.1.1",
     "server-only": "^0.0.1",
     "socks": "^2.8.7",

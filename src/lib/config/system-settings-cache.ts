@@ -276,6 +276,7 @@ export async function getCachedSystemSettings(): Promise<SystemSettings> {
       cacheEffectivenessEnabled: null,
       enableMemoryAdmission: DEFAULT_SETTINGS.enableMemoryAdmission,
       agentCatalogNotes: null,
+      usageHelpMarkdown: null,
       discoveryEnabled: DEFAULT_SETTINGS.discoveryEnabled,
       discoveryConcurrency: DEFAULT_SETTINGS.discoveryConcurrency,
       maxDiscoveryRounds: DEFAULT_SETTINGS.maxDiscoveryRounds,

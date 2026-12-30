@@ -13951,6 +13951,8 @@ export interface operations {
                         enableMemoryAdmission: boolean;
                         /** @description Admin-authored Markdown appended to the model catalog (GET /v1/models/catalog) and the /models page. Null when unset. */
                         agentCatalogNotes: string | null;
+                        /** @description Admin-authored Markdown shown on the usage help page (/help) to every signed-in key. Null when unset. */
+                        usageHelpMarkdown: string | null;
                         /** @description Request replay (response caching and upstream connection reuse) override. Null follows the ENABLE_REQUEST_REPLAY environment variable. */
                         replayEnabled: boolean | null;
                         /** @description Replay completed payload reuse window in minutes. */
@@ -14253,6 +14255,8 @@ export interface operations {
                     enableMemoryAdmission?: boolean;
                     /** @description Admin-authored Markdown appended to the model catalog (GET /v1/models/catalog) and the /models page. Null when unset. */
                     agentCatalogNotes?: string | null;
+                    /** @description Admin-authored Markdown shown on the usage help page (/help) to every signed-in key. Null when unset. */
+                    usageHelpMarkdown?: string | null;
                     /** @description Request replay (response caching and upstream connection reuse) override. Null follows the ENABLE_REQUEST_REPLAY environment variable. */
                     replayEnabled?: boolean | null;
                     /** @description Replay completed payload reuse window in minutes. */
@@ -14430,6 +14434,8 @@ export interface operations {
                         enableMemoryAdmission: boolean;
                         /** @description Admin-authored Markdown appended to the model catalog (GET /v1/models/catalog) and the /models page. Null when unset. */
                         agentCatalogNotes: string | null;
+                        /** @description Admin-authored Markdown shown on the usage help page (/help) to every signed-in key. Null when unset. */
+                        usageHelpMarkdown: string | null;
                         /** @description Request replay (response caching and upstream connection reuse) override. Null follows the ENABLE_REQUEST_REPLAY environment variable. */
                         replayEnabled: boolean | null;
                         /** @description Replay completed payload reuse window in minutes. */

@@ -1,0 +1,7 @@
+{
+  "pageTitle": "Help",
+  "pageDescription": "Guides and FAQs published by the administrator of this site.",
+  "empty": "No help content has been published yet.",
+  "emptyAdmin": "No help content yet. Write it in Markdown in the system settings.",
+  "edit": "Edit help"
+}

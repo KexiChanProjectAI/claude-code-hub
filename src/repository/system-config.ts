@@ -213,6 +213,7 @@ function createFallbackSettings(): SystemSettings {
     cacheEffectivenessEnabled: null,
     enableMemoryAdmission: false,
     agentCatalogNotes: null,
+    usageHelpMarkdown: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -294,6 +295,12 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
   // 本层更新失败（仍有列缺失）时记录的告警
   updateWarn: string;
 }> = [
+  {
+    key: "usageHelpMarkdown",
+    column: systemSettings.usageHelpMarkdown,
+    selectWarn: "system_settings 缺少 usageHelpMarkdown，回退到上一代字段集。",
+    updateWarn: "system_settings 缺少 usageHelpMarkdown，继续降级更新。",
+  },
   {
     key: "agentCatalogNotes",
     column: systemSettings.agentCatalogNotes,
@@ -1001,6 +1008,13 @@ export async function updateSystemSettings(
     if (payload.agentCatalogNotes !== undefined) {
       updates.agentCatalogNotes = payload.agentCatalogNotes?.trim()
         ? payload.agentCatalogNotes
+        : null;
+    }
+
+    // 使用帮助页面正文（如果提供；空白字符串归一为 null）
+    if (payload.usageHelpMarkdown !== undefined) {
+      updates.usageHelpMarkdown = payload.usageHelpMarkdown?.trim()
+        ? payload.usageHelpMarkdown
         : null;
     }
 

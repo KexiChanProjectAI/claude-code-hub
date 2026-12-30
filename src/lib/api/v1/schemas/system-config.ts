@@ -272,6 +272,13 @@ export const SystemSettingsSchema = z
       .describe(
         "Admin-authored Markdown appended to the model catalog (GET /v1/models/catalog) and the /models page. Null when unset."
       ),
+    usageHelpMarkdown: z
+      .string()
+      .max(100000)
+      .nullable()
+      .describe(
+        "Admin-authored Markdown shown on the usage help page (/help) to every signed-in key. Null when unset."
+      ),
     replayEnabled: z
       .boolean()
       .nullable()
